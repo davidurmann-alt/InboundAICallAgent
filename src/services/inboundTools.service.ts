@@ -1,4 +1,4 @@
-import { env, type Env } from '../config/env.js';
+import { env, requireGuidedBoostConfig, type Env } from '../config/env.js';
 import { logger } from '../lib/logger.js';
 import { normalizeTimezone } from '../lib/timezone.js';
 import { verifyRetellSignature } from '../integrations/retell/webhookVerify.js';
@@ -154,10 +154,24 @@ async function dispatch(
   }
 }
 
+/**
+ * Every tool runs while the caller is on the line, so the Guided Boost client used
+ * by the tools is INTERACTIVE — a short timeout and NO retries — exactly like the
+ * booking slot lookup and caller identification. A slow/failing upstream degrades
+ * to a graceful spoken fallback in one bounded attempt rather than stacking the
+ * default retry budget (up to ~maxRetries × timeout ≈ 40s) of silence onto the
+ * call. (The write tools are single-shot regardless; this bounds the retried GET,
+ * e.g. get_lead.)
+ */
+const INTERACTIVE_TOOL_TIMEOUT_MS = 8_000;
+
 function gbClient(injected: GuidedBoostClient | undefined): GuidedBoostClient | null {
   if (injected) return injected;
   try {
-    return new GuidedBoostClient();
+    const config = requireGuidedBoostConfig();
+    return new GuidedBoostClient({
+      config: { ...config, timeoutMs: INTERACTIVE_TOOL_TIMEOUT_MS, maxRetries: 0 },
+    });
   } catch {
     return null;
   }

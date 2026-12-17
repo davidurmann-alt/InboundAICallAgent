@@ -1,9 +1,26 @@
-import { env } from '../config/env.js';
+import { env, requireGuidedBoostConfig } from '../config/env.js';
 import { logger } from '../lib/logger.js';
 import { maskPhone, normalizePhoneToE164 } from '../lib/phone.js';
 import { CallerType, type CallerTypeName } from '../domain/call.js';
 import { GuidedBoostClient } from '../integrations/guidedBoost/client.js';
 import type { InboundIdentifyResponse } from '../integrations/guidedBoost/schemas.js';
+
+/**
+ * Identification is ALWAYS interactive — it runs either in the synchronous
+ * `call_inbound` answer-time hook (the caller is waiting in silence before the
+ * agent speaks) or in an in-call tool. So, exactly like the booking slot lookup,
+ * it uses a short timeout and NO retries: a slow/failing Guided Boost degrades to
+ * "unknown caller" in one bounded attempt rather than stacking the default
+ * retry budget (up to ~maxRetries × timeout ≈ 40s) of dead air onto the call.
+ */
+const INTERACTIVE_IDENTIFY_TIMEOUT_MS = 8_000;
+
+function interactiveClient(): GuidedBoostClient {
+  const config = requireGuidedBoostConfig();
+  return new GuidedBoostClient({
+    config: { ...config, timeoutMs: INTERACTIVE_IDENTIFY_TIMEOUT_MS, maxRetries: 0 },
+  });
+}
 
 /**
  * Result of identifying an inbound caller. Always resolves (never throws): if
@@ -109,7 +126,9 @@ export async function identifyCaller(
 
   let client: GuidedBoostClient;
   try {
-    client = deps.client ?? new GuidedBoostClient();
+    // Interactive: single bounded attempt, so a slow Guided Boost never adds a long
+    // silence to the answer-time hook or an in-call tool (see interactiveClient).
+    client = deps.client ?? interactiveClient();
   } catch {
     // Guided Boost not configured: do not fail the call.
     return unknownIdentity(e164, false);
