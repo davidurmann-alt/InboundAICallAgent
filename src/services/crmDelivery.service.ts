@@ -1,7 +1,7 @@
 import { logger } from '../lib/logger.js';
 import type { GuidedBoostClient } from '../integrations/guidedBoost/client.js';
 import type { CallRepository } from '../repositories/callRepository.js';
-import { finalizeCrmUpdate } from './crmUpdate.service.js';
+import { finalizeCrmUpdate, type CrmUpdateDeps } from './crmUpdate.service.js';
 import { sendCallRecord } from './callRecord.service.js';
 
 /**
@@ -18,8 +18,21 @@ import { sendCallRecord } from './callRecord.service.js';
  *     (or the sweep) re-drives this and the markers tell it exactly what remains;
  *   - a normal duplicate webhook is a no-op (both markers set → return);
  *   - a partial success (one marker set) completes the other half on the next run;
- *   - concurrent deliveries are serialized by an atomic lease claim, so the
- *     non-idempotent note POST happens at most once.
+ *   - CONCURRENT deliveries are serialized by an atomic lease claim, so two in-flight
+ *     deliveries never both POST the non-idempotent note (at-most-once under races).
+ *
+ * Delivery semantics across a CRASH are AT-LEAST-ONCE, not exactly-once: the Guided
+ * Boost notes endpoint is not idempotent and has no dedup key, and the note's
+ * completion marker is written only AFTER the POST returns 200. If the process
+ * crashes in that window the note was delivered but unmarked, and recovery resends
+ * it — one possible duplicate. We prefer that to losing the note, and make it
+ * observable: a crashed holder leaves its lease un-released (the `finally` never
+ * runs), so when a later delivery RECLAIMS a stale lease with the note still
+ * unmarked, we pass `recoveredFromInterruption` to `finalizeCrmUpdate`, which records
+ * a `CRM_NOTE_POSSIBLE_DUPLICATE` event before resending. A clean failure releases
+ * the lease, so ordinary retries are never mis-flagged. The call-record step
+ * (`submitInboundCall`, API 4) is an idempotent upsert keyed by call_id, so its
+ * resend is harmless.
  *
  * Never throws: the underlying deliveries are each non-fatal and self-guarded.
  */
@@ -55,6 +68,21 @@ export async function deliverInboundCrm(
   }
 
   const leaseMs = deps.leaseMs ?? DEFAULT_LEASE_MS;
+  const now = deps.now ?? Date.now();
+
+  // Detect recovery of a CRASHED in-flight attempt: a clean failure releases the lease
+  // in `finally`, so only a crash leaves `crmDeliveryClaimedAt` set. If that prior
+  // claim is already expired (reclaimable) AND the note is still unmarked, the crashed
+  // attempt may have reached the non-idempotent note POST — so this resend could
+  // duplicate it. We still resend (never lose the note) but flag it as possible.
+  const priorClaimMs = record.crmDeliveryClaimedAt
+    ? Date.parse(record.crmDeliveryClaimedAt)
+    : Number.NaN;
+  const reclaimedStaleAttempt =
+    !Number.isNaN(priorClaimMs) &&
+    priorClaimMs <= now - leaseMs &&
+    record.crmUpdatedAt === undefined;
+
   const claimed = await repo.claimCrmDelivery(retellCallId, leaseMs, deps.now);
   if (!claimed) {
     // Another delivery holds a live claim; it will finish, or its lease expires and a
@@ -63,13 +91,17 @@ export async function deliverInboundCrm(
     return { delivered: false, skipped: 'claim_held' };
   }
 
-  const sub = deps.client ? { client: deps.client } : {};
+  const noteSub: CrmUpdateDeps = {
+    ...(deps.client ? { client: deps.client } : {}),
+    ...(reclaimedStaleAttempt ? { recoveredFromInterruption: true } : {}),
+  };
+  const recordSub = deps.client ? { client: deps.client } : {};
   try {
     // Order preserved: the lead call note first, then the call-level record. Each is
     // self-guarded by its own completion marker, so a prior partial success is not
     // repeated.
-    await finalizeCrmUpdate(retellCallId, repo, sub);
-    await sendCallRecord(retellCallId, repo, sub);
+    await finalizeCrmUpdate(retellCallId, repo, noteSub);
+    await sendCallRecord(retellCallId, repo, recordSub);
     return { delivered: true };
   } finally {
     // Release so a partial failure retries promptly on the next trigger instead of

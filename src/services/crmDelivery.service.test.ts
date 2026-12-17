@@ -4,7 +4,7 @@ import {
   createInMemoryCallRepository,
   type CallRepository,
 } from '../repositories/callRepository.js';
-import { CallOutcome, CallStatus } from '../domain/call.js';
+import { CallOutcome, CallStatus, LifecycleEvent } from '../domain/call.js';
 import { fakeGuidedBoostClient } from '../testing/helpers.js';
 
 const CALL_ID = 'call_crmdelivery';
@@ -135,6 +135,76 @@ describe('deliverInboundCrm — concurrency', () => {
     const record = await repo.getByRetellCallId(CALL_ID);
     expect(record?.crmUpdatedAt).toBeDefined();
     expect(record?.callRecordSentAt).toBeDefined();
+  });
+});
+
+describe('deliverInboundCrm — crash-recovery note duplicate observability', () => {
+  const LEASE = 120_000;
+  const T0 = 2_000_000;
+
+  function hasPossibleDuplicate(lifecycle: { event: string }[]): boolean {
+    return lifecycle.some((l) => l.event === LifecycleEvent.CRM_NOTE_POSSIBLE_DUPLICATE);
+  }
+
+  it('flags CRM_NOTE_POSSIBLE_DUPLICATE when it reclaims a crashed in-flight attempt', async () => {
+    const repo = createInMemoryCallRepository();
+    await analyzedRecord(repo, { leadId: 'L1' });
+    // Simulate a prior delivery that claimed the lease and then CRASHED (no release).
+    await repo.claimCrmDelivery(CALL_ID, LEASE, T0);
+
+    const addCallNote = vi.fn().mockResolvedValue(undefined);
+    const submitInboundCall = vi.fn().mockResolvedValue({ ok: true, created: true });
+    const client = fakeGuidedBoostClient({ addCallNote, submitInboundCall });
+
+    // A later delivery runs after the lease has expired → it reclaims the stale lease.
+    const result = await deliverInboundCrm(CALL_ID, repo, {
+      client,
+      leaseMs: LEASE,
+      now: T0 + LEASE + 1,
+    });
+
+    expect(result).toEqual({ delivered: true });
+    expect(addCallNote).toHaveBeenCalledTimes(1); // resent (never lose the note)
+    const record = await repo.getByRetellCallId(CALL_ID);
+    expect(hasPossibleDuplicate(record?.lifecycle ?? [])).toBe(true); // not silent
+    expect(record?.crmUpdatedAt).toBeDefined();
+  });
+
+  it('does NOT flag a possible duplicate on a clean first delivery', async () => {
+    const repo = createInMemoryCallRepository();
+    await analyzedRecord(repo, { leadId: 'L1' });
+    const client = fakeGuidedBoostClient({
+      addCallNote: vi.fn().mockResolvedValue(undefined),
+      submitInboundCall: vi.fn().mockResolvedValue({ ok: true, created: true }),
+    });
+
+    await deliverInboundCrm(CALL_ID, repo, { client, leaseMs: LEASE, now: T0 });
+
+    const record = await repo.getByRetellCallId(CALL_ID);
+    expect(hasPossibleDuplicate(record?.lifecycle ?? [])).toBe(false);
+  });
+
+  it('does NOT flag a possible duplicate when the prior attempt failed cleanly (lease released)', async () => {
+    const repo = createInMemoryCallRepository();
+    await analyzedRecord(repo, { leadId: 'L1' });
+    // First attempt: the note POST fails cleanly (GB error), so the lease is released
+    // in finally and nothing was delivered. A clean failure must not look like a crash.
+    const addCallNote = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('gb 500'))
+      .mockResolvedValue(undefined);
+    const client = fakeGuidedBoostClient({
+      addCallNote,
+      submitInboundCall: vi.fn().mockResolvedValue({ ok: true, created: true }),
+    });
+
+    await deliverInboundCrm(CALL_ID, repo, { client, leaseMs: LEASE, now: T0 });
+    await deliverInboundCrm(CALL_ID, repo, { client, leaseMs: LEASE, now: T0 + 1000 });
+
+    expect(addCallNote).toHaveBeenCalledTimes(2); // retried
+    const record = await repo.getByRetellCallId(CALL_ID);
+    expect(hasPossibleDuplicate(record?.lifecycle ?? [])).toBe(false); // no false flag
+    expect(record?.crmUpdatedAt).toBeDefined();
   });
 });
 

@@ -13,6 +13,17 @@ import type { CallRepository } from '../repositories/callRepository.js';
  * failing the webhook would only trigger provider retries that could duplicate the
  * note. (A durable CRM-note retry queue is a documented follow-up.)
  *
+ * Delivery semantics are AT-LEAST-ONCE, not exactly-once: the Guided Boost notes
+ * endpoint (`POST /api/crm/leads/:id/notes` with `{kind, note}`) is not idempotent
+ * and exposes no dedup/idempotency key (confirmed against both this client and
+ * CallScheduler's). The completion marker is written AFTER the POST returns 200, so
+ * a crash in that narrow window lets the recovery path resend and create ONE
+ * duplicate note. We choose at-least-once (never lose the note) over at-most-once,
+ * and make the possible duplicate OBSERVABLE: when the caller signals this delivery
+ * recovered a crashed in-flight attempt (`recoveredFromInterruption`), a
+ * `CRM_NOTE_POSSIBLE_DUPLICATE` event is recorded before the resend. The note body
+ * carries the Retell call id so the pair is reconcilable.
+ *
  * The booking itself is already recorded in Guided Boost by the booking tool (the
  * appointment + its note); this is the conversation summary/transcript note.
  */
@@ -22,6 +33,13 @@ const TRANSCRIPT_NOTE_LIMIT = 15_000;
 
 export interface CrmUpdateDeps {
   client?: GuidedBoostClient;
+  /**
+   * True when this delivery reclaimed a crashed in-flight attempt, so the
+   * non-idempotent note may already exist remotely. We still resend (never lose the
+   * note), but record a `CRM_NOTE_POSSIBLE_DUPLICATE` event so the duplicate is not
+   * silent. Set by `deliverInboundCrm` when it reclaims a stale delivery lease.
+   */
+  recoveredFromInterruption?: boolean;
 }
 
 export async function finalizeCrmUpdate(
@@ -62,6 +80,21 @@ export async function finalizeCrmUpdate(
   }
 
   const note = buildCallNote(record);
+
+  if (deps.recoveredFromInterruption) {
+    // Recovering a crashed in-flight attempt: the earlier POST MAY already have
+    // created this note (the endpoint is not idempotent). Resend to avoid losing it,
+    // but record that a duplicate is possible so it is never silent and can be
+    // reconciled by the Retell call id carried in the note body.
+    await repo.recordLifecycle(retellCallId, LifecycleEvent.CRM_NOTE_POSSIBLE_DUPLICATE, {
+      leadId: record.leadId,
+      reason: 'resend_after_interrupted_attempt',
+    });
+    logger.warn(
+      { retellCallId, leadId: record.leadId },
+      'crm note: resending after an interrupted attempt; a duplicate note is possible (notes endpoint is not idempotent)',
+    );
+  }
 
   try {
     await client.addCallNote(record.leadId, note);

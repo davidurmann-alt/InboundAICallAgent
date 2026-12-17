@@ -35,6 +35,14 @@ export const LifecycleEvent = {
   CALL_ANALYZED: 'CALL_ANALYZED',
   CRM_UPDATED: 'CRM_UPDATED',
   CRM_UPDATE_FAILED: 'CRM_UPDATE_FAILED',
+  /**
+   * A call note was re-sent while recovering a crashed in-flight delivery. The
+   * Guided Boost notes endpoint is not idempotent and exposes no dedup key, so the
+   * interrupted earlier attempt MAY already have created the note: this records that
+   * a duplicate note is possible for this call (the note carries the Retell call id
+   * for reconciliation). Delivery is at-least-once by design — never dropped.
+   */
+  CRM_NOTE_POSSIBLE_DUPLICATE: 'CRM_NOTE_POSSIBLE_DUPLICATE',
   CALL_COMPLETED: 'CALL_COMPLETED',
   ERROR: 'ERROR',
 } as const;
