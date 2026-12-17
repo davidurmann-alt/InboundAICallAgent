@@ -45,6 +45,21 @@ export interface CallRepository {
   ): Promise<CallRecord | undefined>;
   /** Returns true the FIRST time an event key is seen; false on every repeat. */
   markEventProcessed(retellCallId: string, eventKey: string): Promise<boolean>;
+  /**
+   * Atomically claims CRM delivery for a call. Returns true when THIS caller now
+   * holds the claim — either no claim existed, or the previous holder's lease has
+   * expired (so a crashed delivery is reclaimable). A concurrent caller gets false
+   * and stands down, which serializes the non-idempotent CRM note POST.
+   */
+  claimCrmDelivery(retellCallId: string, leaseMs: number, now?: number): Promise<boolean>;
+  /** Releases a held CRM-delivery claim once a delivery attempt finishes. */
+  releaseCrmDelivery(retellCallId: string): Promise<void>;
+  /**
+   * Retell call ids of ANALYZED calls whose CRM delivery is incomplete (note or
+   * call-record marker still unset) and which have been idle for at least
+   * `olderThanMs` — the input to the recovery sweep. Oldest-idle first, capped.
+   */
+  findCrmDeliveryPending(olderThanMs: number, limit: number, now?: number): Promise<string[]>;
   recordError(retellCallId: string, note: string): Promise<void>;
   count(): Promise<number>;
 }
@@ -95,6 +110,7 @@ export type CallRecordPatch = Partial<
     | 'ownerEmail'
     | 'ownerName'
     | 'crmUpdatedAt'
+    | 'callRecordSentAt'
   >
 >;
 
@@ -227,6 +243,52 @@ class InMemoryCallRepository implements CallRepository {
     record.processedEventKeys.push(eventKey);
     this.touch(record);
     return true;
+  }
+
+  // Atomic w.r.t. the event loop: the check-and-set runs with no intervening await,
+  // so two concurrently-awaited claims resolve to exactly one winner.
+  async claimCrmDelivery(
+    retellCallId: string,
+    leaseMs: number,
+    now: number = Date.now(),
+  ): Promise<boolean> {
+    const record = this.byRetellId.get(retellCallId);
+    if (!record) return false;
+    const claimedAt = record.crmDeliveryClaimedAt
+      ? Date.parse(record.crmDeliveryClaimedAt)
+      : Number.NaN;
+    const held = !Number.isNaN(claimedAt) && claimedAt > now - leaseMs;
+    if (held) return false;
+    record.crmDeliveryClaimedAt = new Date(now).toISOString();
+    this.touch(record);
+    return true;
+  }
+
+  async releaseCrmDelivery(retellCallId: string): Promise<void> {
+    const record = this.byRetellId.get(retellCallId);
+    if (!record) return;
+    delete record.crmDeliveryClaimedAt;
+    this.touch(record);
+  }
+
+  async findCrmDeliveryPending(
+    olderThanMs: number,
+    limit: number,
+    now: number = Date.now(),
+  ): Promise<string[]> {
+    const cutoff = now - olderThanMs;
+    const pending: Array<{ id: string; updatedAt: number }> = [];
+    for (const record of this.byRetellId.values()) {
+      if (record.status !== CallStatus.ANALYZED) continue;
+      const complete =
+        record.crmUpdatedAt !== undefined && record.callRecordSentAt !== undefined;
+      if (complete) continue;
+      const updatedAt = Date.parse(record.updatedAt);
+      if (!Number.isNaN(updatedAt) && updatedAt > cutoff) continue;
+      pending.push({ id: record.retellCallId, updatedAt });
+    }
+    pending.sort((a, b) => a.updatedAt - b.updatedAt);
+    return pending.slice(0, limit).map((p) => p.id);
   }
 
   async recordError(retellCallId: string, note: string): Promise<void> {

@@ -30,6 +30,11 @@ export async function sendCallRecord(
   const record = await repo.getByRetellCallId(retellCallId);
   if (!record) return { sent: false };
 
+  // Already delivered — idempotent no-op. This persisted completion marker (not the
+  // per-event dedup guard) is what makes delivery safe to re-drive on a retry/sweep
+  // without re-sending, so it can no longer be permanently skipped by a crash.
+  if (record.callRecordSentAt) return { sent: true };
+
   let client: GuidedBoostClient | null;
   try {
     client = deps.client ?? new GuidedBoostClient();
@@ -60,6 +65,10 @@ export async function sendCallRecord(
 
   try {
     const result = await client.submitInboundCall(input);
+    // Persist the completion marker FIRST so a crash right after the CRM accepted the
+    // upsert cannot cause a re-send on the next retry/sweep. The endpoint is a
+    // call-id-keyed upsert, so even a rare double-send would be a safe no-op.
+    await repo.update(retellCallId, { callRecordSentAt: new Date().toISOString() });
     await repo.recordLifecycle(retellCallId, LifecycleEvent.CRM_UPDATED, {
       target: 'call_record',
       created: result.created === true,

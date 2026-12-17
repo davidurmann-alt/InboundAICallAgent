@@ -19,8 +19,7 @@ import {
 } from '../domain/call.js';
 import { callRepository, type CallRepository } from '../repositories/callRepository.js';
 import { identifyCaller } from './callerIdentification.service.js';
-import { finalizeCrmUpdate } from './crmUpdate.service.js';
-import { sendCallRecord } from './callRecord.service.js';
+import { deliverInboundCrm } from './crmDelivery.service.js';
 import { resolveBrand } from '../lib/brand.js';
 import type { GuidedBoostClient } from '../integrations/guidedBoost/client.js';
 
@@ -196,7 +195,15 @@ async function handleLifecycleEvent(
     brand: resolveBrand(call.to_number ?? undefined),
   });
 
-  // Idempotency: apply each event type at most once per call.
+  // call_analyzed is handled specially: its artifact capture and CRM delivery must
+  // be crash-recoverable, so they are NOT gated behind the one-shot event mark (see
+  // handleCallAnalyzed). The other lifecycle events have no external side effect, so
+  // the event-dedup guard still gates them whole.
+  if (event === 'call_analyzed') {
+    return handleCallAnalyzed(retellCallId, call, repo, crmClient);
+  }
+
+  // Idempotency: apply each (non-analyzed) event type at most once per call.
   const first = await repo.markEventProcessed(retellCallId, event);
   if (!first) {
     logger.debug({ event, retellCallId }, 'duplicate inbound webhook event ignored');
@@ -232,8 +239,26 @@ async function handleLifecycleEvent(
     return { status: 'processed', event, retellCallId, changed: true };
   }
 
-  // call_analyzed: capture artifacts and finalize the CRM update.
+  // Only call_started / call_ended reach here; call_analyzed returned above.
+  return { status: 'processed', event, retellCallId, changed: true };
+}
+
+/**
+ * Handles `call_analyzed`. Artifact capture (status, transcript, summary, sentiment,
+ * recording, outcome) is idempotent — monotonic status, last-writer update — so it
+ * runs on EVERY delivery; a crash before it therefore cannot lose the transcript.
+ * Only the one-shot audit row is gated by the event-dedup mark (so the mark is NOT
+ * weakened and the timeline is never duplicated). CRM delivery is then re-driven
+ * every time through the markers-based, concurrency-safe, crash-recoverable path.
+ */
+async function handleCallAnalyzed(
+  retellCallId: string,
+  call: RetellCallObject,
+  repo: CallRepository,
+  crmClient: GuidedBoostClient | undefined,
+): Promise<InboundWebhookResult> {
   await repo.advanceStatus(retellCallId, CallStatus.ANALYZED);
+
   const patch: Parameters<CallRepository['update']>[1] = {};
   if (typeof call.transcript === 'string' && call.transcript.length > 0) {
     patch.transcript = call.transcript;
@@ -250,22 +275,24 @@ async function handleLifecycleEvent(
   // Refine the outcome, but never downgrade a confirmed booking.
   const record = await repo.getByRetellCallId(retellCallId);
   patch.outcome = refineOutcome(record, call);
-
   await repo.update(retellCallId, patch);
-  await repo.recordLifecycle(retellCallId, LifecycleEvent.CALL_ANALYZED, {
-    sentiment: sentiment ?? null,
-    hasTranscript: Boolean(patch.transcript),
-  });
 
-  await finalizeCrmUpdate(retellCallId, repo, crmClient ? { client: crmClient } : {});
+  // Audit row EXACTLY once (the dedup guard is kept for this).
+  const firstAnalyzed = await repo.markEventProcessed(retellCallId, 'call_analyzed');
+  if (firstAnalyzed) {
+    await repo.recordLifecycle(retellCallId, LifecycleEvent.CALL_ANALYZED, {
+      sentiment: sentiment ?? null,
+      hasTranscript: Boolean(patch.transcript),
+    });
+  }
 
-  // Send the call-level record to the CRM (API 4) at the end of EVERY call — even
-  // with no lead/inquiry/issue. Never throws; the durable Neon record is preserved
-  // on failure. Idempotent: this runs once per call (behind the event dedup guard).
-  await sendCallRecord(retellCallId, repo, crmClient ? { client: crmClient } : {});
+  // Durable CRM delivery (lead call note + inbound-call record). Driven by its own
+  // completion markers, NOT this event mark, so a crash after the mark can no longer
+  // permanently skip it: the next webhook retry or the recovery sweep completes it.
+  await deliverInboundCrm(retellCallId, repo, crmClient ? { client: crmClient } : {});
 
-  logger.info({ event, retellCallId }, 'inbound call analyzed and CRM finalized');
-  return { status: 'processed', event, retellCallId, changed: true };
+  logger.info({ retellCallId }, 'inbound call analyzed and CRM delivery driven');
+  return { status: 'processed', event: 'call_analyzed', retellCallId, changed: firstAnalyzed };
 }
 
 function refineOutcome(

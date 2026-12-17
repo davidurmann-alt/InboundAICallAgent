@@ -63,6 +63,7 @@ const COLUMN_MAP: Record<string, string> = {
   ownerEmail: 'owner_email',
   ownerName: 'owner_name',
   crmUpdatedAt: 'crm_updated_at',
+  callRecordSentAt: 'call_record_sent_at',
 };
 
 const ERROR_EVENTS = new Set<LifecycleEventName>([
@@ -262,6 +263,50 @@ export class PostgresCallRepository implements CallRepository {
     return (result.rowCount ?? 0) === 1;
   }
 
+  async claimCrmDelivery(
+    retellCallId: string,
+    leaseMs: number,
+    now: number = Date.now(),
+  ): Promise<boolean> {
+    // Atomic compare-and-set: a concurrent claimer waits on the row lock, then
+    // re-evaluates the WHERE against the committed row, so exactly one wins. The
+    // lease (`claimed_at < now - leaseMs`) makes a crashed holder's claim reclaimable.
+    const result = await getPool().query(
+      `UPDATE inbound_calls
+         SET crm_delivery_claimed_at = to_timestamp($3 / 1000.0), updated_at = now()
+       WHERE retell_call_id = $1
+         AND (crm_delivery_claimed_at IS NULL
+              OR crm_delivery_claimed_at < to_timestamp(($3 - $2) / 1000.0))`,
+      [retellCallId, leaseMs, now],
+    );
+    return (result.rowCount ?? 0) === 1;
+  }
+
+  async releaseCrmDelivery(retellCallId: string): Promise<void> {
+    await getPool().query(
+      `UPDATE inbound_calls SET crm_delivery_claimed_at = NULL, updated_at = now()
+       WHERE retell_call_id = $1`,
+      [retellCallId],
+    );
+  }
+
+  async findCrmDeliveryPending(
+    olderThanMs: number,
+    limit: number,
+    now: number = Date.now(),
+  ): Promise<string[]> {
+    const { rows } = await getPool().query<{ retell_call_id: string }>(
+      `SELECT retell_call_id FROM inbound_calls
+        WHERE status = 'ANALYZED'
+          AND (crm_updated_at IS NULL OR call_record_sent_at IS NULL)
+          AND updated_at < to_timestamp(($2 - $1) / 1000.0)
+        ORDER BY updated_at ASC
+        LIMIT $3`,
+      [olderThanMs, now, limit],
+    );
+    return rows.map((r) => r.retell_call_id);
+  }
+
   async recordError(retellCallId: string, note: string): Promise<void> {
     await getPool().query(
       `UPDATE inbound_calls
@@ -374,6 +419,10 @@ function rowToRecord(row: Row): CallRecord {
   if (ownerName !== undefined) record.ownerName = ownerName;
   const crmUpdatedAt = toIso(row.crm_updated_at);
   if (crmUpdatedAt !== undefined) record.crmUpdatedAt = crmUpdatedAt;
+  const callRecordSentAt = toIso(row.call_record_sent_at);
+  if (callRecordSentAt !== undefined) record.callRecordSentAt = callRecordSentAt;
+  const crmDeliveryClaimedAt = toIso(row.crm_delivery_claimed_at);
+  if (crmDeliveryClaimedAt !== undefined) record.crmDeliveryClaimedAt = crmDeliveryClaimedAt;
 
   return record;
 }

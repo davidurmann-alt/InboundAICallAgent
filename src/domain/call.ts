@@ -218,8 +218,16 @@ export interface CallRecord {
   lifecycle: LifecycleEntry[];
   /** Webhook/event identities already applied, for idempotent delivery. */
   processedEventKeys: string[];
-  /** Whether the terminal CRM update has been delivered (once). */
+  /** When the terminal CRM note was delivered (once). Completion marker. */
   crmUpdatedAt?: string;
+  /** When the inbound-call record (API 4) was delivered (once). Completion marker. */
+  callRecordSentAt?: string;
+  /**
+   * Lease claim timestamp for CRM delivery. Set while a delivery is in flight so a
+   * concurrent delivery stands down; reclaimable once the lease expires (a crashed
+   * holder). Never a completion signal — the two markers above are.
+   */
+  crmDeliveryClaimedAt?: string;
 
   /** Sanitized, non-PII error notes for debugging. */
   errors: string[];

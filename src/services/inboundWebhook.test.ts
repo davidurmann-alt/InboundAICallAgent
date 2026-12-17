@@ -343,6 +343,55 @@ describe('processInboundWebhook — call record (API 4)', () => {
     expect(submitInboundCall).toHaveBeenCalledTimes(1);
   });
 
+  it('recovers CRM delivery on a webhook retry after the first delivery failed (crash window)', async () => {
+    const repo = createInMemoryCallRepository();
+    const now = Date.now();
+    await processInboundWebhook({ ...startedPayload(now), apiKey: TEST_API_KEY, now, repo });
+    await repo.update(CALL_ID, { leadId: 'L42' });
+
+    // First call_analyzed: the event is deduped as processed, but CRM delivery fails
+    // entirely (simulating a crash / outage after the webhook was accepted).
+    const failing = fakeGuidedBoostClient({
+      addCallNote: vi.fn().mockRejectedValue(new Error('crashed before delivery')),
+      submitInboundCall: vi.fn().mockRejectedValue(new Error('crashed before delivery')),
+    });
+    const first = await processInboundWebhook({
+      ...analyzedPayload(now),
+      apiKey: TEST_API_KEY,
+      now,
+      repo,
+      crmClient: failing,
+    });
+    expect(first.status).toBe('processed');
+    let record = await repo.getByRetellCallId(CALL_ID);
+    expect(record?.crmUpdatedAt).toBeUndefined(); // nothing delivered yet
+    expect(record?.callRecordSentAt).toBeUndefined();
+
+    // Retell retries the webhook. Even though the event is already deduped, CRM
+    // delivery is driven by completion markers, so the retry completes it.
+    const addCallNote = vi.fn().mockResolvedValue(undefined);
+    const submitInboundCall = vi.fn().mockResolvedValue({ ok: true, created: true });
+    const working = fakeGuidedBoostClient({ addCallNote, submitInboundCall });
+    const second = await processInboundWebhook({
+      ...analyzedPayload(now),
+      apiKey: TEST_API_KEY,
+      now,
+      repo,
+      crmClient: working,
+    });
+
+    expect(second.status).toBe('processed');
+    expect(addCallNote).toHaveBeenCalledTimes(1);
+    expect(submitInboundCall).toHaveBeenCalledTimes(1);
+    record = await repo.getByRetellCallId(CALL_ID);
+    expect(record?.crmUpdatedAt).toBeDefined();
+    expect(record?.callRecordSentAt).toBeDefined();
+    // The analyzed audit row is still written exactly once (dedup preserved).
+    expect(
+      record?.lifecycle.filter((l) => l.event === LifecycleEvent.CALL_ANALYZED),
+    ).toHaveLength(1);
+  });
+
   it('omits optional fields that are not available (e.g. no recording_url)', async () => {
     const repo = createInMemoryCallRepository();
     const submitInboundCall = vi.fn().mockResolvedValue({ ok: true, created: true });

@@ -6,6 +6,11 @@ import { createShutdownHandler } from './lib/shutdown.js';
 import { runMigrations } from './db/migrate.js';
 import { backfillBrands } from './db/backfillBrands.js';
 import { closePool } from './db/pool.js';
+import { callRepository } from './repositories/callRepository.js';
+import { sweepPendingCrmDeliveries } from './services/crmDelivery.service.js';
+
+/** Handle of the periodic CRM-delivery recovery sweep, cleared on shutdown. */
+let crmDeliverySweepTimer: NodeJS.Timeout | undefined;
 
 function closeServer(server: Server): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -19,8 +24,14 @@ function closeServer(server: Server): Promise<void> {
 function registerProcessHandlers(server: Server): void {
   const shutdown = createShutdownHandler({
     closeServer: () => closeServer(server),
-    // Release the Postgres pool (if one was created) during graceful shutdown.
-    disconnect: () => closePool(),
+    // Stop the recovery sweep, then release the Postgres pool, during shutdown.
+    disconnect: () => {
+      if (crmDeliverySweepTimer) {
+        clearInterval(crmDeliverySweepTimer);
+        crmDeliverySweepTimer = undefined;
+      }
+      return closePool();
+    },
     exit: (code) => process.exit(code),
   });
 
@@ -99,7 +110,30 @@ async function start(): Promise<void> {
     process.exit(1);
   });
 
+  startCrmDeliverySweep();
   registerProcessHandlers(server);
+}
+
+/**
+ * Starts the periodic CRM-delivery recovery sweep. Only runs with a database (the
+ * in-memory store is per-process and not shared, so there is nothing durable to
+ * recover) and when enabled. Unref'd so it never keeps the process alive, and never
+ * throws (the sweep swallows its own errors).
+ */
+function startCrmDeliverySweep(): void {
+  if (!databaseEnabled || !env.CRM_DELIVERY_SWEEP_ENABLED) return;
+  crmDeliverySweepTimer = setInterval(() => {
+    void sweepPendingCrmDeliveries(
+      callRepository,
+      { leaseMs: env.CRM_DELIVERY_LEASE_MS },
+      { olderThanMs: env.CRM_DELIVERY_RETRY_AFTER_MS, limit: env.CRM_DELIVERY_SWEEP_BATCH },
+    );
+  }, env.CRM_DELIVERY_SWEEP_INTERVAL_MS);
+  crmDeliverySweepTimer.unref();
+  logger.info(
+    { intervalMs: env.CRM_DELIVERY_SWEEP_INTERVAL_MS },
+    'crm delivery recovery sweep started',
+  );
 }
 
 void start().catch((error: unknown) => {

@@ -27,6 +27,16 @@ function optionalString() {
   );
 }
 
+/** A boolean flag from an env string: true for 1/true/yes/on (case-insensitive). */
+function booleanFlag(defaultValue: boolean) {
+  return z.preprocess((value) => {
+    if (typeof value !== 'string') return value;
+    const v = value.trim().toLowerCase();
+    if (v === '') return defaultValue;
+    return v === '1' || v === 'true' || v === 'yes' || v === 'on';
+  }, z.boolean().default(defaultValue));
+}
+
 /** Splits a comma-separated list into trimmed, non-empty entries. */
 const commaList = z.string().transform((value) =>
   value
@@ -163,6 +173,30 @@ const envSchema = z.object({
   // connection string (contains the password) and is NEVER logged.
   // -------------------------------------------------------------------------
   DATABASE_URL: optionalString(),
+
+  // -------------------------------------------------------------------------
+  // CRM delivery recovery sweep. The end-of-call CRM push (lead note + call
+  // record) is delivered best-effort from the webhook and driven by persisted
+  // completion markers; this periodic sweep re-drives any ANALYZED call whose
+  // delivery never completed (crash, restart, or a partial/transient failure
+  // after the webhook already returned 200). Only runs when a database is
+  // configured (the in-memory store is per-process and not shared anyway).
+  // -------------------------------------------------------------------------
+
+  /** Enable the periodic CRM-delivery recovery sweep (only effective with a database). */
+  CRM_DELIVERY_SWEEP_ENABLED: booleanFlag(true),
+
+  /** How often the recovery sweep runs. */
+  CRM_DELIVERY_SWEEP_INTERVAL_MS: z.coerce.number().int().min(5_000).max(3_600_000).default(60_000),
+
+  /** Only recover calls idle at least this long, so the sweep never races a live webhook. */
+  CRM_DELIVERY_RETRY_AFTER_MS: z.coerce.number().int().min(5_000).max(3_600_000).default(60_000),
+
+  /** Max calls recovered per sweep cycle. */
+  CRM_DELIVERY_SWEEP_BATCH: z.coerce.number().int().min(1).max(500).default(50),
+
+  /** Lease for the CRM-delivery claim; a crashed holder is reclaimable after this. */
+  CRM_DELIVERY_LEASE_MS: z.coerce.number().int().min(10_000).max(1_800_000).default(120_000),
 });
 
 export type Env = z.infer<typeof envSchema>;

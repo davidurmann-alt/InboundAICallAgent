@@ -1,0 +1,127 @@
+import { logger } from '../lib/logger.js';
+import type { GuidedBoostClient } from '../integrations/guidedBoost/client.js';
+import type { CallRepository } from '../repositories/callRepository.js';
+import { finalizeCrmUpdate } from './crmUpdate.service.js';
+import { sendCallRecord } from './callRecord.service.js';
+
+/**
+ * Durable, recoverable, concurrency-safe delivery of the end-of-call CRM push: the
+ * lead call note (API: notes) and the inbound-call record (API 4).
+ *
+ * This is driven by the two PERSISTED completion markers (`crmUpdatedAt`,
+ * `callRecordSentAt`) rather than the per-event idempotency guard. That decoupling
+ * is the fix for the `call_analyzed` crash window: previously the event was marked
+ * processed BEFORE delivery, so a crash in that window let a webhook retry skip
+ * delivery forever. Now:
+ *
+ *   - a crash after the event mark no longer skips delivery — the next webhook retry
+ *     (or the sweep) re-drives this and the markers tell it exactly what remains;
+ *   - a normal duplicate webhook is a no-op (both markers set → return);
+ *   - a partial success (one marker set) completes the other half on the next run;
+ *   - concurrent deliveries are serialized by an atomic lease claim, so the
+ *     non-idempotent note POST happens at most once.
+ *
+ * Never throws: the underlying deliveries are each non-fatal and self-guarded.
+ */
+
+export interface CrmDeliveryDeps {
+  /** Injected for tests; otherwise each delivery builds its own Guided Boost client. */
+  client?: GuidedBoostClient;
+  /** Claim lease: a crashed holder's claim is reclaimable after this. */
+  leaseMs?: number;
+  /** Injected for deterministic tests. */
+  now?: number;
+}
+
+/** Default claim lease — comfortably longer than a delivery's worst-case duration. */
+const DEFAULT_LEASE_MS = 120_000;
+
+export type DeliverResult =
+  | { delivered: true }
+  | { delivered: false; skipped: 'no_record' | 'already_done' | 'claim_held' };
+
+export async function deliverInboundCrm(
+  retellCallId: string,
+  repo: CallRepository,
+  deps: CrmDeliveryDeps = {},
+): Promise<DeliverResult> {
+  const record = await repo.getByRetellCallId(retellCallId);
+  if (!record) return { delivered: false, skipped: 'no_record' };
+
+  // Fast path: already fully delivered (the normal duplicate webhook). No claim, no
+  // CRM call — so a duplicate never re-sends the note or the call record.
+  if (record.crmUpdatedAt !== undefined && record.callRecordSentAt !== undefined) {
+    return { delivered: false, skipped: 'already_done' };
+  }
+
+  const leaseMs = deps.leaseMs ?? DEFAULT_LEASE_MS;
+  const claimed = await repo.claimCrmDelivery(retellCallId, leaseMs, deps.now);
+  if (!claimed) {
+    // Another delivery holds a live claim; it will finish, or its lease expires and a
+    // later retry/sweep reclaims. This is what prevents a duplicate note under
+    // concurrent webhook deliveries.
+    return { delivered: false, skipped: 'claim_held' };
+  }
+
+  const sub = deps.client ? { client: deps.client } : {};
+  try {
+    // Order preserved: the lead call note first, then the call-level record. Each is
+    // self-guarded by its own completion marker, so a prior partial success is not
+    // repeated.
+    await finalizeCrmUpdate(retellCallId, repo, sub);
+    await sendCallRecord(retellCallId, repo, sub);
+    return { delivered: true };
+  } finally {
+    // Release so a partial failure retries promptly on the next trigger instead of
+    // waiting out the lease. On full success the completion markers gate re-entry.
+    await repo.releaseCrmDelivery(retellCallId);
+  }
+}
+
+export interface CrmDeliverySweepOptions {
+  /** Only consider calls idle for at least this long, to avoid racing a live webhook. */
+  olderThanMs?: number;
+  /** Max calls to recover per sweep. */
+  limit?: number;
+  now?: number;
+}
+
+/**
+ * Recovery sweep: finds ANALYZED calls whose CRM delivery never completed — a crash,
+ * a process restart, or a partial/transient failure AFTER the webhook already
+ * returned 200 (so Retell will not retry it) — and re-drives delivery. Idempotent
+ * and bounded; never throws. This is the backstop that turns best-effort webhook
+ * delivery into eventual delivery.
+ */
+export async function sweepPendingCrmDeliveries(
+  repo: CallRepository,
+  deps: CrmDeliveryDeps = {},
+  options: CrmDeliverySweepOptions = {},
+): Promise<{ attempted: number; delivered: number }> {
+  const olderThanMs = options.olderThanMs ?? 60_000;
+  const limit = options.limit ?? 50;
+  let attempted = 0;
+  let delivered = 0;
+
+  try {
+    const pending = await repo.findCrmDeliveryPending(olderThanMs, limit, options.now);
+    for (const retellCallId of pending) {
+      attempted += 1;
+      try {
+        const result = await deliverInboundCrm(retellCallId, repo, deps);
+        if (result.delivered) delivered += 1;
+      } catch (error) {
+        logger.error({ retellCallId, err: errName(error) }, 'crm delivery sweep: item failed');
+      }
+    }
+    if (attempted > 0) logger.info({ attempted, delivered }, 'crm delivery sweep complete');
+  } catch (error) {
+    logger.error({ err: errName(error) }, 'crm delivery sweep: query failed');
+  }
+
+  return { attempted, delivered };
+}
+
+function errName(error: unknown): string {
+  return error instanceof Error ? error.name : 'unknown';
+}
