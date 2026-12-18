@@ -148,7 +148,9 @@ export async function sweepPendingCrmDeliveries(
     }
     if (attempted > 0) logger.info({ attempted, delivered }, 'crm delivery sweep complete');
   } catch (error) {
-    logger.error({ err: errName(error) }, 'crm delivery sweep: query failed');
+    // Surface the message, not just the name: the previous `name`-only log rendered
+    // every failure as the useless string "error", hiding a deterministic query bug.
+    logger.error({ err: errInfo(error) }, 'crm delivery sweep: query failed');
   }
 
   return { attempted, delivered };
@@ -156,4 +158,8 @@ export async function sweepPendingCrmDeliveries(
 
 function errName(error: unknown): string {
   return error instanceof Error ? error.name : 'unknown';
+}
+
+function errInfo(error: unknown): { name: string; message: string } | 'unknown' {
+  return error instanceof Error ? { name: error.name, message: error.message } : 'unknown';
 }

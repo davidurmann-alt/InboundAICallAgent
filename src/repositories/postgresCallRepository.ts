@@ -271,13 +271,20 @@ export class PostgresCallRepository implements CallRepository {
     // Atomic compare-and-set: a concurrent claimer waits on the row lock, then
     // re-evaluates the WHERE against the committed row, so exactly one wins. The
     // lease (`claimed_at < now - leaseMs`) makes a crashed holder's claim reclaimable.
+    //
+    // The two instants are computed in JS and passed as timestamptz parameters.
+    // Doing the lease arithmetic in SQL across two bind parameters (`$3 - $2`) left
+    // both untyped ("unknown - unknown", SQLSTATE 42725), so every claim threw — on
+    // the sweep AND the live webhook delivery path.
+    const claimAt = new Date(now);
+    const reclaimBefore = new Date(now - leaseMs);
     const result = await getPool().query(
       `UPDATE inbound_calls
-         SET crm_delivery_claimed_at = to_timestamp($3 / 1000.0), updated_at = now()
+         SET crm_delivery_claimed_at = $2, updated_at = now()
        WHERE retell_call_id = $1
          AND (crm_delivery_claimed_at IS NULL
-              OR crm_delivery_claimed_at < to_timestamp(($3 - $2) / 1000.0))`,
-      [retellCallId, leaseMs, now],
+              OR crm_delivery_claimed_at < $3)`,
+      [retellCallId, claimAt, reclaimBefore],
     );
     return (result.rowCount ?? 0) === 1;
   }
@@ -295,14 +302,19 @@ export class PostgresCallRepository implements CallRepository {
     limit: number,
     now: number = Date.now(),
   ): Promise<string[]> {
+    // Compute the idle cutoff in JS and pass it as a single timestamptz parameter.
+    // Doing the arithmetic in SQL across two bind parameters (`$2 - $1`) left both
+    // untyped ("unknown - unknown", SQLSTATE 42725), so the query failed on every
+    // run. Comparing `updated_at < $1` instead lets the column type the parameter.
+    const cutoff = new Date(now - olderThanMs);
     const { rows } = await getPool().query<{ retell_call_id: string }>(
       `SELECT retell_call_id FROM inbound_calls
         WHERE status = 'ANALYZED'
           AND (crm_updated_at IS NULL OR call_record_sent_at IS NULL)
-          AND updated_at < to_timestamp(($2 - $1) / 1000.0)
+          AND updated_at < $1
         ORDER BY updated_at ASC
-        LIMIT $3`,
-      [olderThanMs, now, limit],
+        LIMIT $2`,
+      [cutoff, limit],
     );
     return rows.map((r) => r.retell_call_id);
   }
