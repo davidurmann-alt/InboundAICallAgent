@@ -188,6 +188,13 @@ async function identifyCallerTool(
   const args = identifyCallerArgsSchema.safeParse(rawArgs);
   const phone =
     args.success && args.data.phone_number ? args.data.phone_number : record.callerNumber;
+  // A CONFIRMED email lets the agent re-identify a caller whose NUMBER was unknown
+  // (the Dec 5 failure: known guest calling from an unrecognised phone). Guided Boost
+  // matches on phone OR email, so both are passed when available.
+  const email = args.success ? args.data.email : undefined;
+  // Retain the email locally so the end-of-call note / inquiry keeps it even if the
+  // lookup finds nothing (never lose what the caller told us).
+  if (email) await repo.mergeCollectedInfo(record.retellCallId, { email });
 
   // ONE authoritative Guided Boost call resolves identity, owner, newest lead,
   // booking/consultation state and phone-verification together. Brand is resolved
@@ -195,6 +202,7 @@ async function identifyCallerTool(
   const identity = await identifyCaller(phone, {
     ...(client ? { client } : {}),
     brand: record.brand,
+    ...(email ? { email } : {}),
   });
   const known = identity.known;
 
@@ -221,11 +229,22 @@ async function identifyCallerTool(
   });
 
   if (!known) {
-    await repo.recordLifecycle(record.retellCallId, LifecycleEvent.NEW_CALLER, {});
+    await repo.recordLifecycle(record.retellCallId, LifecycleEvent.NEW_CALLER, {
+      lookupFailed: identity.lookupFailed,
+      ...(email ? { triedEmail: true } : {}),
+    });
     return {
       known: false,
       caller_type: identity.callerType,
       verified_by_phone: identity.verifiedByPhone,
+      // A FAILED lookup (timeout / unreachable / bad response) is NOT proof the
+      // caller is new. Tell the agent so it does not firmly classify them: it should
+      // re-identify (e.g. after confirming an email) or escalate rather than start a
+      // brand-new enquiry on a failed lookup.
+      ...(identity.lookupFailed ? { identification_inconclusive: true } : {}),
+      // Tells the agent an email WAS already tried (so a still-unknown result after
+      // an email lookup is a genuine no-match, not a reason to ask for the email again).
+      ...(email ? { identified_by_email_attempted: true } : {}),
     };
   }
 
@@ -237,11 +256,19 @@ async function identifyCallerTool(
   }
 
   // Always-safe identity fields (never payment/booking specifics).
+  //
+  // Routing directive: an existing guest must NOT be run through the new-enquiry
+  // qualification or the consultation calendar. `recommended_flow` is derived
+  // SERVER-SIDE from the match (existing_booking when the guest has a booking,
+  // else existing_guest) so the agent has a deterministic switch, WITHOUT exposing
+  // booking specifics to a caller who is not phone-verified (those stay gated below).
   const response: Record<string, unknown> = {
     known: true,
     caller_type: identity.callerType,
     verified_by_phone: identity.verifiedByPhone,
     has_existing_consultation: identity.hasExistingConsultation,
+    is_existing_guest: true,
+    recommended_flow: identity.hasBooking ? 'existing_booking' : 'existing_guest',
   };
   if (identity.personKey) response['person_key'] = identity.personKey;
   if (identity.personId) response['person_id'] = identity.personId;
@@ -604,6 +631,7 @@ async function submitInquiryTool(
     captured: true,
     outcome: result.outcome,
     ...(result.leadId ? { lead_id: result.leadId } : {}),
+    ...(result.onExistingLead ? { on_existing_lead: true } : {}),
     message:
       result.outcome === 'sent'
         ? 'Your inquiry has been sent to our team; a consultant will follow up.'

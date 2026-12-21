@@ -78,6 +78,185 @@ describe('identify_caller tool', () => {
   });
 });
 
+describe('identify_caller — email re-identification and existing-guest routing', () => {
+  it('re-identifies by a confirmed email when the phone was unknown, and routes to the existing-booking flow', async () => {
+    const repo = await seededRepo();
+    const identifyInboundCaller = vi.fn().mockResolvedValue({
+      known: true,
+      verified_by_phone: false, // called from an unrecognised number
+      has_booking: true,
+      person_key: 'lead:L2',
+      name: 'Beth',
+      lead: { lead_id: 'L2', status: 'Booked' },
+    });
+    const client = fakeGuidedBoostClient({ identifyInboundCaller });
+    const { rawBody, signature } = toolPayload(TOOL.IDENTIFY_CALLER, { email: 'beth@example.com' });
+
+    const result = await processToolRequest({
+      rawBody,
+      signature,
+      apiKey: TEST_API_KEY,
+      repo,
+      client,
+    });
+
+    expect(result.status).toBe('ok');
+    if (result.status === 'ok') {
+      expect(result.payload['known']).toBe(true);
+      expect(result.payload['is_existing_guest']).toBe(true);
+      expect(result.payload['recommended_flow']).toBe('existing_booking');
+      // Booking specifics stay withheld for a caller who is not phone-verified.
+      expect(result.payload['has_booking']).toBeUndefined();
+      expect(result.payload['trip']).toBeUndefined();
+    }
+    // The confirmed email actually reached Guided Boost (so the match can happen).
+    expect(identifyInboundCaller).toHaveBeenCalledWith(
+      expect.objectContaining({ email: 'beth@example.com' }),
+    );
+    // Email retained locally for the end-of-call note / inquiry.
+    expect((await repo.getByRetellCallId(CALL_ID))?.collectedInfo.email).toBe('beth@example.com');
+  });
+
+  it('recommends the plain existing-guest flow when the known guest has no booking', async () => {
+    const repo = await seededRepo();
+    const client = fakeGuidedBoostClient({
+      identifyInboundCaller: vi.fn().mockResolvedValue({
+        known: true,
+        verified_by_phone: true,
+        has_booking: false,
+        person_key: 'lead:L3',
+        name: 'Cara',
+        lead: { lead_id: 'L3' },
+      }),
+    });
+    const { rawBody, signature } = toolPayload(TOOL.IDENTIFY_CALLER, {});
+
+    const result = await processToolRequest({
+      rawBody,
+      signature,
+      apiKey: TEST_API_KEY,
+      repo,
+      client,
+    });
+
+    if (result.status === 'ok') {
+      expect(result.payload['is_existing_guest']).toBe(true);
+      expect(result.payload['recommended_flow']).toBe('existing_guest');
+    }
+  });
+
+  it('does NOT treat a FAILED lookup as a new caller (flags identification_inconclusive)', async () => {
+    const repo = await seededRepo();
+    const client = fakeGuidedBoostClient({
+      identifyInboundCaller: vi.fn().mockRejectedValue(new Error('timeout')),
+    });
+    const { rawBody, signature } = toolPayload(TOOL.IDENTIFY_CALLER, { email: 'x@example.com' });
+
+    const result = await processToolRequest({
+      rawBody,
+      signature,
+      apiKey: TEST_API_KEY,
+      repo,
+      client,
+    });
+
+    expect(result.status).toBe('ok');
+    if (result.status === 'ok') {
+      expect(result.payload['known']).toBe(false);
+      expect(result.payload['identification_inconclusive']).toBe(true);
+    }
+  });
+
+  it('a genuine no-match after an email lookup is a real new caller, not inconclusive', async () => {
+    const repo = await seededRepo();
+    const client = fakeGuidedBoostClient({
+      identifyInboundCaller: vi.fn().mockResolvedValue({ known: false, verified_by_phone: false }),
+    });
+    const { rawBody, signature } = toolPayload(TOOL.IDENTIFY_CALLER, { email: 'x@example.com' });
+
+    const result = await processToolRequest({
+      rawBody,
+      signature,
+      apiKey: TEST_API_KEY,
+      repo,
+      client,
+    });
+
+    if (result.status === 'ok') {
+      expect(result.payload['known']).toBe(false);
+      expect(result.payload['identification_inconclusive']).toBeUndefined();
+      expect(result.payload['identified_by_email_attempted']).toBe(true);
+    }
+  });
+});
+
+describe('submit_inquiry — existing-lead reuse (created:false / on_existing_lead)', () => {
+  it('reuses the existing lead_id (no duplicate) and surfaces on_existing_lead', async () => {
+    const repo = await seededRepo();
+    const submitInboundInquiry = vi.fn().mockResolvedValue({
+      ok: true,
+      created: false,
+      on_existing_lead: true,
+      lead_id: 'EXIST-1',
+      known_person: true,
+    });
+    const client = fakeGuidedBoostClient({ submitInboundInquiry });
+    const { rawBody, signature } = toolPayload(TOOL.SUBMIT_INQUIRY, {
+      email: 'guest@example.com',
+      inquiry: 'A question about my upcoming trip',
+    });
+
+    const result = await processToolRequest({
+      rawBody,
+      signature,
+      apiKey: TEST_API_KEY,
+      repo,
+      client,
+    });
+
+    expect(result.status).toBe('ok');
+    if (result.status === 'ok') {
+      expect(result.payload['lead_id']).toBe('EXIST-1');
+      expect(result.payload['on_existing_lead']).toBe(true);
+    }
+    const record = await repo.getByRetellCallId(CALL_ID);
+    // The existing lead is adopted so team-slots / appointments use it, and no
+    // second lead is created.
+    expect(record?.leadId).toBe('EXIST-1');
+    expect(record?.leadCreated).toBe(false);
+  });
+
+  it('does not adopt an undefined lead id when the existing-lead response omits lead_id', async () => {
+    const repo = await seededRepo();
+    const submitInboundInquiry = vi.fn().mockResolvedValue({
+      ok: true,
+      created: false,
+      on_existing_lead: true,
+      // lead_id intentionally omitted (incomplete response)
+    });
+    const client = fakeGuidedBoostClient({ submitInboundInquiry });
+    const { rawBody, signature } = toolPayload(TOOL.SUBMIT_INQUIRY, {
+      email: 'guest@example.com',
+      inquiry: 'Hello',
+    });
+
+    const result = await processToolRequest({
+      rawBody,
+      signature,
+      apiKey: TEST_API_KEY,
+      repo,
+      client,
+    });
+
+    if (result.status === 'ok') {
+      expect(result.payload['lead_id']).toBeUndefined();
+    }
+    // No lead id adopted → a later booking safely refuses rather than calling
+    // team-slots / appointments with an undefined lead.
+    expect((await repo.getByRetellCallId(CALL_ID))?.leadId).toBeUndefined();
+  });
+});
+
 describe('create_lead tool', () => {
   it('creates a lead and associates it with the call', async () => {
     const repo = await seededRepo();

@@ -72,6 +72,14 @@ const optionalText = z.string().trim().min(1).max(2000).optional();
 export const identifyCallerArgsSchema = z.object({
   /** Optional: the tool falls back to the call's own caller number when omitted. */
   phone_number: z.string().trim().min(1).max(32).optional(),
+  /**
+   * Optional: a CONFIRMED email to (re-)identify by. This is the fix for the
+   * "unknown number, known email" case — when the caller's number did not match
+   * but they then give an email tied to an existing guest/booking, the agent calls
+   * this tool again with the email so the guest is found. Guided Boost matches on
+   * phone OR email, so both are sent when available.
+   */
+  email: z.string().trim().email().max(320).optional(),
 });
 
 export const getLeadArgsSchema = z.object({

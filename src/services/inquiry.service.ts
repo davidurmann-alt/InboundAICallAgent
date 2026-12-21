@@ -30,6 +30,8 @@ export type SubmitInquiryOutcome = 'sent' | 'captured' | 'failed';
 export interface SubmitInquiryResult {
   outcome: SubmitInquiryOutcome;
   leadId?: string;
+  /** True when the inquiry matched an existing guest (`created:false` + existing lead). */
+  onExistingLead?: boolean;
 }
 
 export interface SubmitInquiryDeps {
@@ -127,6 +129,12 @@ export async function submitInquiry(
 
     // `created: false` is a SUCCESSFUL idempotent outcome (an existing recent lead
     // was updated) — never treated as an error, and no second local lead is created.
+    // `created:false` + `on_existing_lead:true` → the inquiry matched an existing
+    // guest; `lead_id` is that existing lead. We adopt `lead_id` whenever present
+    // (new OR existing) so downstream team-slots / appointments use the right lead
+    // and we never create a duplicate.
+    const onExistingLead =
+      result.on_existing_lead === true || (result.created === false && Boolean(result.lead_id));
     const patch: Parameters<CallRepository['update']>[1] = { inquiryStatus: InquiryStatus.SENT };
     if (result.lead_id && !record.leadId) {
       patch.leadId = result.lead_id;
@@ -140,12 +148,17 @@ export async function submitInquiry(
     await repo.recordLifecycle(retellCallId, LifecycleEvent.LEAD_CAPTURED, {
       delivery: 'sent',
       created: result.created === true,
+      onExistingLead,
       ...(result.lead_id ? { leadId: result.lead_id } : {}),
       ...(result.person_id ? { personId: result.person_id } : {}),
       ...(typeof result.known_person === 'boolean' ? { knownPerson: result.known_person } : {}),
     });
 
-    return { outcome: 'sent', ...(result.lead_id ? { leadId: result.lead_id } : {}) };
+    return {
+      outcome: 'sent',
+      ...(result.lead_id ? { leadId: result.lead_id } : {}),
+      ...(onExistingLead ? { onExistingLead: true } : {}),
+    };
   } catch (error) {
     // Preserve locally; mark for CRM retry. The call still completes normally.
     await repo.recordError(retellCallId, 'inquiry submit failed');

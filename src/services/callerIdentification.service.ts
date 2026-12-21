@@ -53,6 +53,12 @@ export interface CallerIdentity {
   e164: string | null;
   /** True when a lookup was actually performed (vs. skipped for no phone/email). */
   lookupPerformed: boolean;
+  /**
+   * True when a lookup was attempted but FAILED (unreachable / auth / bad shape),
+   * as opposed to succeeding with "no match". The caller must NOT be treated as a
+   * confirmed new guest on a failed lookup — the agent should retry or escalate.
+   */
+  lookupFailed: boolean;
   /** Whether Guided Boost recognises this caller. */
   known: boolean;
   /**
@@ -88,11 +94,16 @@ export interface IdentifyCallerDeps {
   email?: string | null;
 }
 
-function unknownIdentity(e164: string | null, lookupPerformed: boolean): CallerIdentity {
+function unknownIdentity(
+  e164: string | null,
+  lookupPerformed: boolean,
+  lookupFailed = false,
+): CallerIdentity {
   return {
     callerType: CallerType.UNKNOWN,
     e164,
     lookupPerformed,
+    lookupFailed,
     known: false,
     verifiedByPhone: false,
     hasExistingConsultation: false,
@@ -149,7 +160,7 @@ export async function identifyCaller(
       { caller: maskPhone(e164), err: error instanceof Error ? error.name : 'unknown' },
       'caller identification failed; continuing as unknown caller',
     );
-    return unknownIdentity(e164, true);
+    return unknownIdentity(e164, true, true);
   }
 
   return mapIdentity(response, e164);
@@ -164,6 +175,7 @@ function mapIdentity(response: InboundIdentifyResponse, e164: string | null): Ca
       callerType: CallerType.UNKNOWN,
       e164,
       lookupPerformed: true,
+      lookupFailed: false,
       known: false,
       verifiedByPhone,
       hasExistingConsultation: false,
@@ -175,6 +187,7 @@ function mapIdentity(response: InboundIdentifyResponse, e164: string | null): Ca
     callerType: CallerType.EXISTING_LEAD,
     e164,
     lookupPerformed: true,
+    lookupFailed: false,
     known: true,
     verifiedByPhone,
     hasExistingConsultation: Boolean(response.consultation),

@@ -130,6 +130,38 @@ describe('identifyCaller (POST /api/caller/inbound/identify)', () => {
     expect(identity.known).toBe(false);
     expect(identity.callerType).toBe(CallerType.UNKNOWN);
     expect(identity.lookupPerformed).toBe(true);
+    // A FAILED lookup is flagged so the caller is not taken as a confirmed new guest.
+    expect(identity.lookupFailed).toBe(true);
+  });
+
+  it('a successful no-match is NOT a failed lookup', async () => {
+    const { client } = clientReturning({ known: false, verified_by_phone: false });
+    const identity = await identifyCaller(PHONE, { client });
+
+    expect(identity.known).toBe(false);
+    expect(identity.lookupPerformed).toBe(true);
+    expect(identity.lookupFailed).toBe(false);
+  });
+
+  it('identifies by EMAIL when the phone is un-normalizable (the Dec 5 case)', async () => {
+    const { client, identifyInboundCaller } = clientReturning(
+      identifyResponse({ verified_by_phone: false, has_booking: true }),
+    );
+    // Un-normalizable number, but a confirmed email is supplied.
+    const identity = await identifyCaller('2318310814', {
+      client,
+      email: 'guest@example.com',
+    });
+
+    expect(identity.known).toBe(true);
+    expect(identity.hasBooking).toBe(true);
+    expect(identity.lookupPerformed).toBe(true);
+    // The lookup went out with a null phone and the email (so Guided Boost can match).
+    expect(identifyInboundCaller).toHaveBeenCalledWith({
+      brand: 'HW',
+      phone: null,
+      email: 'guest@example.com',
+    });
   });
 
   it('sends the configured brand (default HW), overridable per call', async () => {

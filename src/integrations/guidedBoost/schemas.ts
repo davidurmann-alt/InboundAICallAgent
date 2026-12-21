@@ -366,6 +366,13 @@ export const inboundInquiryResponseSchema = z
     person_id: idString.nullish(),
     person_key: z.string().nullish(),
     created: z.boolean().nullish(),
+    /**
+     * `created: false` + `on_existing_lead: true` → the inquiry phone/email matched
+     * an existing guest on this brand, so NO new lead was made and `lead_id` is that
+     * existing lead. We reuse `lead_id` whenever present (regardless of this flag),
+     * but it is typed + surfaced for observability and correct routing.
+     */
+    on_existing_lead: z.boolean().nullish(),
     known_person: z.boolean().nullish(),
     owner: z
       .object({ name: z.string().nullish(), email: z.string().nullish() })
