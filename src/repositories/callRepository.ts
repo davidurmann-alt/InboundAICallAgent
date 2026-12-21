@@ -55,6 +55,38 @@ export interface CallRepository {
   /** Releases a held CRM-delivery claim once a delivery attempt finishes. */
   releaseCrmDelivery(retellCallId: string): Promise<void>;
   /**
+   * Atomically claims delivery of ONE issue (keyed by `signature`) within a call, so
+   * a repeated or concurrent `log_issue` for the SAME issue does not POST twice. The
+   * key is `(retell_call_id, signature)`: a genuinely DIFFERENT issue has a different
+   * signature and claims independently. Returns `claimed:true` when THIS caller may
+   * now POST — because no prior attempt existed, or a previous holder's lease expired
+   * or was released. A live claim or a completed send returns `claimed:false`, and the
+   * caller stands down without POSTing. `possibleDuplicate:true` flags that an earlier
+   * attempt for this signature already ran (a reclaimed lease): since the Guided Boost
+   * issue endpoint is single-shot with no dedup key, that earlier attempt MAY already
+   * have created the issue + emailed, so re-sending risks a duplicate notification.
+   */
+  claimIssueDelivery(
+    retellCallId: string,
+    signature: string,
+    leaseMs: number,
+    now?: number,
+  ): Promise<IssueClaimResult>;
+  /** Marks an issue delivery as sent (terminal) so no later claim ever re-POSTs it. */
+  markIssueDeliverySent(retellCallId: string, signature: string, now?: number): Promise<void>;
+  /**
+   * Frees an issue-delivery lease after an UNCERTAIN outcome (timeout / 5xx /
+   * unreadable response), KEEPING the attempt record so the next claim is flagged
+   * `possibleDuplicate`. Never touches a row already marked sent.
+   */
+  releaseIssueDeliveryLease(retellCallId: string, signature: string): Promise<void>;
+  /**
+   * Forgets an issue-delivery attempt after a DEFINITE non-delivery (4xx / 429 / an
+   * `ok:false` body) so a clean retry can POST fresh with no duplicate risk. Never
+   * touches a row already marked sent.
+   */
+  abandonIssueDelivery(retellCallId: string, signature: string): Promise<void>;
+  /**
    * Retell call ids of ANALYZED calls whose CRM delivery is incomplete (note or
    * call-record marker still unset) and which have been idle for at least
    * `olderThanMs` — the input to the recovery sweep. Oldest-idle first, capped.
@@ -62,6 +94,18 @@ export interface CallRepository {
   findCrmDeliveryPending(olderThanMs: number, limit: number, now?: number): Promise<string[]>;
   recordError(retellCallId: string, note: string): Promise<void>;
   count(): Promise<number>;
+}
+
+/** Outcome of an atomic {@link CallRepository.claimIssueDelivery} attempt. */
+export interface IssueClaimResult {
+  /** True when THIS caller now holds the claim and may POST the issue. */
+  claimed: boolean;
+  /**
+   * True only when `claimed` and a prior attempt for the same signature existed (a
+   * reclaimed lease). The earlier POST may have reached Guided Boost, so re-sending
+   * risks a duplicate agent notification — the caller should record a possible dup.
+   */
+  possibleDuplicate: boolean;
 }
 
 export interface CreateInboundInput {
@@ -126,6 +170,12 @@ export type CallRecordPatch = Partial<
 class InMemoryCallRepository implements CallRepository {
   private readonly byRetellId = new Map<string, CallRecord>();
   private readonly byId = new Map<string, CallRecord>();
+  // Per-(call, issue-signature) delivery ledger, mirroring the Postgres
+  // `inbound_issue_deliveries` table. Key: `${retellCallId}\u0000${signature}`.
+  private readonly issueDeliveries = new Map<
+    string,
+    { status: 'claimed' | 'sent'; claimedAt: number | null; attempts: number }
+  >();
 
   async createOrGetInbound(input: CreateInboundInput): Promise<CallRecord> {
     const existing = this.byRetellId.get(input.retellCallId);
@@ -269,6 +319,53 @@ class InMemoryCallRepository implements CallRepository {
     if (!record) return;
     delete record.crmDeliveryClaimedAt;
     this.touch(record);
+  }
+
+  // Atomic w.r.t. the event loop: the whole read-decide-write runs with no intervening
+  // await, so two concurrently-awaited claims for one signature yield one winner.
+  async claimIssueDelivery(
+    retellCallId: string,
+    signature: string,
+    leaseMs: number,
+    now: number = Date.now(),
+  ): Promise<IssueClaimResult> {
+    const key = `${retellCallId}\u0000${signature}`;
+    const existing = this.issueDeliveries.get(key);
+    if (!existing) {
+      this.issueDeliveries.set(key, { status: 'claimed', claimedAt: now, attempts: 1 });
+      return { claimed: true, possibleDuplicate: false };
+    }
+    if (existing.status === 'sent') return { claimed: false, possibleDuplicate: false };
+    const leaseLive = existing.claimedAt !== null && existing.claimedAt > now - leaseMs;
+    if (leaseLive) return { claimed: false, possibleDuplicate: false };
+    // Reclaim an expired or released lease. A prior attempt existed, so flag a possible
+    // duplicate — the earlier POST may have reached Guided Boost.
+    existing.status = 'claimed';
+    existing.claimedAt = now;
+    existing.attempts += 1;
+    return { claimed: true, possibleDuplicate: true };
+  }
+
+  async markIssueDeliverySent(
+    retellCallId: string,
+    signature: string,
+    _now: number = Date.now(),
+  ): Promise<void> {
+    const key = `${retellCallId}\u0000${signature}`;
+    const existing = this.issueDeliveries.get(key);
+    if (existing) existing.status = 'sent';
+  }
+
+  async releaseIssueDeliveryLease(retellCallId: string, signature: string): Promise<void> {
+    const key = `${retellCallId}\u0000${signature}`;
+    const existing = this.issueDeliveries.get(key);
+    if (existing && existing.status !== 'sent') existing.claimedAt = null;
+  }
+
+  async abandonIssueDelivery(retellCallId: string, signature: string): Promise<void> {
+    const key = `${retellCallId}\u0000${signature}`;
+    const existing = this.issueDeliveries.get(key);
+    if (existing && existing.status !== 'sent') this.issueDeliveries.delete(key);
   }
 
   async findCrmDeliveryPending(

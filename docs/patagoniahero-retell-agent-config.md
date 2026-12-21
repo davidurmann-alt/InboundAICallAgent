@@ -83,10 +83,19 @@ the agent responds gracefully), never an HTTP error.
 #### The 10 tools (unchanged from HW)
 
 ```jsonc
-// 1. identify_caller — call FIRST. Resolves the caller from their phone.
+// 1. identify_caller — call FIRST (by phone), and AGAIN with a confirmed email when
+//    the phone did not match. Resolves the caller from their phone OR email.
 { "name": "identify_caller", "parameters": { "type": "object", "properties": {
-  "phone_number": { "type": "string", "description": "Caller's number; omit to use the call's own caller id." }
+  "phone_number": { "type": "string", "description": "Caller's number; omit to use the call's own caller id." },
+  "email": { "type": "string", "description": "A CONFIRMED email to (re-)identify by when the number was unknown. Guided Boost matches on phone OR email." }
 } } }
+// returns (known):   { known:true, caller_type, is_existing_guest:true,
+//            recommended_flow:"existing_booking"|"existing_guest", person_key?, lead_id?,
+//            name?, existing_owner?, lead_status?, has_existing_consultation,
+//            existing_consultation?, has_booking? (phone-verified only), trip? (verified only) }
+// returns (unknown): { known:false, caller_type, verified_by_phone,
+//            identification_inconclusive? (true ONLY when the lookup FAILED — do not
+//            treat as a confirmed new caller), identified_by_email_attempted? }
 
 // 2. get_lead — fetch details for a known lead.
 { "name": "get_lead", "parameters": { "type": "object", "required": ["lead_id"],
@@ -113,12 +122,24 @@ the agent responds gracefully), never an HTTP error.
   "budget": {"type":"string"}, "interests": {"type":"string"}, "travel_style": {"type":"string"},
   "inquiry": {"type":"string", "description": "The caller's request in their own words."},
   "consultation_requested": {"type":"boolean"}, "booking_failed": {"type":"boolean"} } } }
+// returns: { captured, outcome: "sent"|"captured"|"failed", lead_id?, on_existing_lead?, message }
+//   on_existing_lead:true → the inquiry matched an existing guest; lead_id is that
+//   existing lead (no duplicate was created) — reuse it for slots/booking.
 
-// 6. log_issue — EXISTING caller's issue. normal → CRM note; urgent → escalation.
+// 6. log_issue — EXISTING caller's issue / existing booking / urgent help. normal → CRM
+//    note; urgent → escalation to the agent (+ admins). kind + urgency combine freely.
 { "name": "log_issue", "parameters": { "type": "object", "required": ["issue"], "properties": {
   "issue": {"type":"string"},
   "urgency": {"type":"string", "enum": ["normal","urgent"]},
+  "kind": {"type":"string", "enum": ["question","existing_booking","wants_consultant","complaint","other"],
+    "description": "Use existing_booking whenever the caller already has a booking/reservation/confirmed trip." },
   "request_existing_consultant": {"type":"boolean"} } } }
+// returns: { logged, urgent?, escalated?, deduplicated?, message }
+//   The backend deduplicates an identical issue per call: a repeated or concurrent
+//   log_issue for the SAME issue (same kind + urgency + text) is collapsed — no second
+//   issue and no duplicate alert — and comes back with deduplicated:true. A genuinely
+//   DIFFERENT issue is always delivered. Trust `escalated`/`message`; do not assert an
+//   alert the result did not confirm.
 
 // 7. add_call_note — free-form note on the lead.
 { "name": "add_call_note", "parameters": { "type": "object", "required": ["note"],
@@ -173,6 +194,25 @@ availability, consultant names, appointment details, prices, or CRM information.
 
 Start by calling identify_caller.
 
+ROUTING PRECEDENCE (check top-down; the FIRST match wins — never run a later flow
+once an earlier one applies):
+  1. URGENT help / asks for a live human now → urgent-help flow (no calendar).
+  2. Existing booking — identify_caller recommended_flow = "existing_booking", OR
+     has_booking = true, OR the caller says they already have a booking/reservation/
+     confirmed trip (e.g. "I'm already booked", "I have a reservation", "my trip is
+     confirmed", "I'm booked for the W trek in March", "I need help with an existing
+     trip") → existing-booking flow (no calendar, no new sales qualification).
+  3. Existing guest — known = true (recommended_flow = "existing_guest") → existing-
+     caller flow.
+  4. Otherwise → new-enquiry flow.
+
+RE-IDENTIFY BY EMAIL (critical): the first identify_caller uses the caller's number,
+which is often NOT on file. If it returns known = false and the caller gives an email,
+CONFIRM the email back to them, then call identify_caller AGAIN with that email. Use
+the SECOND result to route. Do not keep qualifying someone as a new enquiry before you
+have tried their email. If identify returns identification_inconclusive = true (the
+lookup failed), do not assert they are new — ask for an email and retry, or escalate.
+
 == PATAGONIAHERO PACKAGES ==
 You know six PatagoniaHero packages. Recommend the TOP 3 first when they naturally
 match the caller's interest, but you can discuss and recommend ALL six.
@@ -202,6 +242,28 @@ trekking / ice field / Huemul → #4; Antarctica, short on time → #5; Antarcti
 kayaking/wildlife up close → #6. If unsure, ask one or two questions about their
 interests, timeframe, and fitness, then recommend from the TOP 3 first.
 
+== URGENT help (existing booked guest OR anyone asking for immediate help / a live
+   agent) ==
+- Do NOT look up or offer consultation slots — skip the calendar entirely.
+- Call log_issue with urgency = "urgent" (and kind = "existing_booking" when they have
+  a booking; both combine). Then rely on the tool result: tell them it's been flagged
+  as urgent and the team will follow up as a priority. Do NOT claim a specific person
+  was alerted unless the result confirms it (escalated = true), and NEVER promise a
+  specific callback time.
+- If they ask again for a human, acknowledge warmly but do NOT call log_issue a second
+  time for the same request — one urgent issue is enough. (The backend also dedups an
+  identical repeat, so an accidental double-call won't double-alert — but don't rely on
+  that; avoid the repeat.)
+
+== EXISTING booking (recommended_flow = "existing_booking", has_booking = true, or the
+   caller says they already have a booking) ==
+- Greet them; if existing_owner is present, acknowledge their consultant.
+- Call log_issue with kind = "existing_booking" (urgency "urgent" if time-sensitive).
+  Do NOT offer a consultation calendar and do NOT create a new sales lead or run sales
+  qualification.
+- If identity could not pin the exact record, still log the existing_booking issue so
+  their team follows up — never fall back to treating them as a new prospect.
+
 == NEW caller (known = false) ==
 - Help with their question. Collect only what's relevant and offered: name, phone,
   email, destination/package interest, travel dates, travelers, budget, interests,
@@ -223,17 +285,21 @@ interests, timeframe, and fitness, then recommend from the TOP 3 first.
          call submit_inquiry with booking_failed = true so the team can follow up.
   • If NO: call submit_inquiry (consultation_requested = false) to capture their
     inquiry so the team can follow up. This is a good outcome.
+  • If submit_inquiry returns on_existing_lead = true, the caller actually matched an
+    existing guest — use the returned lead_id for any slots/booking; do not create a
+    second lead.
 
-== EXISTING caller (known = true) ==
+== EXISTING caller (known = true, no booking) ==
+(If they have a booking, use the EXISTING booking flow; if it's urgent, use URGENT help.)
 - Greet them by name; if existing_owner is present, acknowledge their consultant.
 - If has_existing_consultation is true, do NOT book another one — help with their
-  existing booking instead.
+  existing consultation instead.
 - Understand their need:
   • Simple/non-urgent question → call log_issue with the details (urgency "normal").
   • They want their existing consultant → call log_issue with
     request_existing_consultant = true.
-  • Urgent problem (e.g. travelling now, booking failure, emergency) → call log_issue
-    with urgency "urgent" so it is escalated.
+  • Anything urgent, or an existing-booking problem, is handled by the URGENT help /
+    EXISTING booking flows above (no calendar) — route there instead.
   • Genuinely needs a NEW consultation and has none → availability DATE-FIRST and
     RE-CHECK before booking (same steps and same booked = true + appointment_id rule
     as above).

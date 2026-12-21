@@ -687,6 +687,19 @@ async function logIssueTool(
     };
   }
 
+  if (result.deduplicated === true) {
+    // The same issue was already submitted earlier in this call. No second issue was
+    // created and no duplicate alert was sent — reassure without claiming a new alert.
+    return {
+      logged: true,
+      deduplicated: true,
+      urgent,
+      message: urgent
+        ? 'That’s already flagged as urgent for our team — they’ll follow up as a priority.'
+        : 'That’s already on your record for the team to follow up — no need to repeat it.',
+    };
+  }
+
   return {
     logged: true,
     urgent,

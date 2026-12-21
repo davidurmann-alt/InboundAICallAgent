@@ -15,7 +15,12 @@ import {
 } from '../domain/call.js';
 import { getPool } from '../db/pool.js';
 import { env } from '../config/env.js';
-import type { CallRepository, CallRecordPatch, CreateInboundInput } from './callRepository.js';
+import type {
+  CallRepository,
+  CallRecordPatch,
+  CreateInboundInput,
+  IssueClaimResult,
+} from './callRepository.js';
 
 /**
  * Postgres-backed inbound call store (production).
@@ -294,6 +299,70 @@ export class PostgresCallRepository implements CallRepository {
       `UPDATE inbound_calls SET crm_delivery_claimed_at = NULL, updated_at = now()
        WHERE retell_call_id = $1`,
       [retellCallId],
+    );
+  }
+
+  async claimIssueDelivery(
+    retellCallId: string,
+    signature: string,
+    leaseMs: number,
+    now: number = Date.now(),
+  ): Promise<IssueClaimResult> {
+    // Atomic insert-or-reclaim keyed by (retell_call_id, signature). A fresh row is
+    // inserted on the first attempt; a repeat conflicts and reclaims ONLY when the
+    // prior attempt is not already sent and its lease has lapsed (NULL after a clean
+    // release, or older than the lease). A live claim or a sent row leaves the WHERE
+    // false, so no row is returned and the caller stands down. Concurrent claimers
+    // serialize on the row lock, so exactly one reclaims.
+    //
+    // Instants are computed in JS and bound as timestamptz, as elsewhere here: lease
+    // arithmetic across two untyped bind parameters trips "unknown - unknown"
+    // (SQLSTATE 42725). `attempts >= 2` means a prior attempt existed → possible dup.
+    const claimAt = new Date(now);
+    const reclaimBefore = new Date(now - leaseMs);
+    const { rows, rowCount } = await getPool().query<{ attempts: number }>(
+      `INSERT INTO inbound_issue_deliveries (retell_call_id, signature, status, claimed_at, attempts)
+            VALUES ($1, $2, 'claimed', $3, 1)
+       ON CONFLICT (retell_call_id, signature) DO UPDATE
+            SET status = 'claimed',
+                claimed_at = $3,
+                attempts = inbound_issue_deliveries.attempts + 1
+          WHERE inbound_issue_deliveries.status <> 'sent'
+            AND (inbound_issue_deliveries.claimed_at IS NULL
+                 OR inbound_issue_deliveries.claimed_at < $4)
+       RETURNING attempts`,
+      [retellCallId, signature, claimAt, reclaimBefore],
+    );
+    const claimed = (rowCount ?? 0) === 1;
+    const attempts = rows[0]?.attempts ?? 0;
+    return { claimed, possibleDuplicate: claimed && attempts >= 2 };
+  }
+
+  async markIssueDeliverySent(
+    retellCallId: string,
+    signature: string,
+    now: number = Date.now(),
+  ): Promise<void> {
+    await getPool().query(
+      `UPDATE inbound_issue_deliveries SET status = 'sent', sent_at = $3
+         WHERE retell_call_id = $1 AND signature = $2`,
+      [retellCallId, signature, new Date(now)],
+    );
+  }
+
+  async releaseIssueDeliveryLease(retellCallId: string, signature: string): Promise<void> {
+    await getPool().query(
+      `UPDATE inbound_issue_deliveries SET claimed_at = NULL
+         WHERE retell_call_id = $1 AND signature = $2 AND status <> 'sent'`,
+      [retellCallId, signature],
+    );
+  }
+
+  async abandonIssueDelivery(retellCallId: string, signature: string): Promise<void> {
+    await getPool().query(
+      `DELETE FROM inbound_issue_deliveries
+         WHERE retell_call_id = $1 AND signature = $2 AND status <> 'sent'`,
+      [retellCallId, signature],
     );
   }
 

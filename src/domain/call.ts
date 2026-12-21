@@ -43,6 +43,22 @@ export const LifecycleEvent = {
    * for reconciliation). Delivery is at-least-once by design — never dropped.
    */
   CRM_NOTE_POSSIBLE_DUPLICATE: 'CRM_NOTE_POSSIBLE_DUPLICATE',
+  /**
+   * A second log_issue for the SAME issue (same kind + urgency + text) arrived during
+   * one call while an earlier submission was still in flight or already sent. It was
+   * deduplicated — no second Guided Boost issue was POSTed and no duplicate agent
+   * notification was sent.
+   */
+  ISSUE_DEDUPLICATED: 'ISSUE_DEDUPLICATED',
+  /**
+   * An issue was re-submitted after an earlier attempt for the same (call, issue)
+   * ended in an UNCERTAIN outcome (timeout / 5xx / unreadable response). The Guided
+   * Boost issue endpoint is single-shot with no dedup key, so that earlier attempt MAY
+   * already have created the issue + emailed the agent: this records that a duplicate
+   * notification is possible. Delivery is at-least-once for an uncertain outcome —
+   * preferred over silently dropping an existing guest's escalation.
+   */
+  ISSUE_POSSIBLE_DUPLICATE: 'ISSUE_POSSIBLE_DUPLICATE',
   CALL_COMPLETED: 'CALL_COMPLETED',
   ERROR: 'ERROR',
 } as const;
