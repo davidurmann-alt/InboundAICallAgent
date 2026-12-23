@@ -235,7 +235,10 @@ export function parseEnv(source: NodeJS.ProcessEnv, now: number = Date.now()): E
     throw new Error(`Invalid environment configuration:\n${details}`);
   }
 
-  const rotationIssues = retellKeyRotationIssues(result.data, now);
+  const rotationIssues = [
+    ...retellKeyFormatIssues(result.data),
+    ...retellKeyRotationIssues(result.data, now),
+  ];
   if (rotationIssues.length > 0) {
     // Same value-free style as above: names and rules only, never key material.
     throw new Error(
@@ -257,6 +260,25 @@ export function parsePreviousKeyUntil(value: string | undefined): number | null 
   if (value === undefined || !ISO_WITH_OFFSET.test(value)) return null;
   const ms = Date.parse(value);
   return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Key-material format rules, checked at boot. A Retell key is a single token: any
+ * whitespace (a trailing space or newline pasted into the Render dashboard) would
+ * silently change the HMAC key, so every signed webhook and tool call would fail
+ * with 401 after a rotation. Fail closed at boot instead, naming the variable only.
+ */
+export function retellKeyFormatIssues(
+  source: Pick<Env, 'RETELL_API_KEY' | 'RETELL_API_KEY_PREVIOUS'>,
+): string[] {
+  const issues: string[] = [];
+  for (const name of ['RETELL_API_KEY', 'RETELL_API_KEY_PREVIOUS'] as const) {
+    const value = source[name];
+    if (value !== undefined && /\s/.test(value)) {
+      issues.push(`${name}: must not contain whitespace (check for a pasted trailing space or newline)`);
+    }
+  }
+  return issues;
 }
 
 /**
