@@ -5,7 +5,7 @@
   "description": "Headless backend service for the inbound AI calling experience (Retell inbound). Integrates with Guided Boost over HTTP; no frontend.",
   "type": "module",
   "engines": {
-    "node": ">=20.11.0"
+    "node": ">=26.15.1 <27"
   },
   "main": "dist/server.js",
   "scripts": {
