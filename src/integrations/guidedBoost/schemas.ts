@@ -158,8 +158,8 @@ export type InboundIdentifyResponse = z.infer<typeof inboundIdentifyResponseSche
 /** `GET /api/crm/leads/<id>` — permissive detail view. */
 export const leadDetailSchema = z
   .object({
-    captured: z.record(z.unknown()).nullish(),
-    current: z.record(z.unknown()).nullish(),
+    captured: z.record(z.string(), z.unknown()).nullish(),
+    current: z.record(z.string(), z.unknown()).nullish(),
     personKey: z.string().nullish(),
     answers: z.array(z.unknown()).nullish(),
     phone: z.unknown().nullish(),
@@ -177,9 +177,9 @@ export type LeadDetail = z.infer<typeof leadDetailSchema>;
 export const personLeadEntrySchema = z
   .object({
     source: z.string().nullish(),
-    captured: z.record(z.unknown()).nullish(),
-    current: z.record(z.unknown()).nullish(),
-    overrides: z.record(z.unknown()).nullish(),
+    captured: z.record(z.string(), z.unknown()).nullish(),
+    current: z.record(z.string(), z.unknown()).nullish(),
+    overrides: z.record(z.string(), z.unknown()).nullish(),
   })
   .passthrough();
 
@@ -209,7 +209,7 @@ export type PersonAppointment = z.infer<typeof personAppointmentSchema>;
 export const personHistorySchema = z
   .object({
     personKey: z.string().nullish(),
-    profile: z.record(z.unknown()).nullish(),
+    profile: z.record(z.string(), z.unknown()).nullish(),
     leads: z.array(personLeadEntrySchema).nullish(),
     appointments: z.array(personAppointmentSchema).nullish(),
     notes: z.array(z.unknown()).nullish(),

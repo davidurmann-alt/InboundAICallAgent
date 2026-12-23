@@ -32,7 +32,7 @@ const callAnalysisSchema = z
     call_summary: z.string().nullish(),
     in_voicemail: z.boolean().nullish(),
     user_sentiment: z.string().nullish(),
-    custom_analysis_data: z.record(z.unknown()).nullish(),
+    custom_analysis_data: z.record(z.string(), z.unknown()).nullish(),
   })
   .passthrough();
 
@@ -56,8 +56,8 @@ const callObjectSchema = z
     transcript_with_tool_calls: z.array(z.unknown()).nullish(),
     recording_url: z.string().nullish(),
     public_log_url: z.string().nullish(),
-    metadata: z.record(z.unknown()).nullish(),
-    retell_llm_dynamic_variables: z.record(z.unknown()).nullish(),
+    metadata: z.record(z.string(), z.unknown()).nullish(),
+    retell_llm_dynamic_variables: z.record(z.string(), z.unknown()).nullish(),
   })
   .passthrough();
 
