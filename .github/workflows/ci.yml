@@ -1,0 +1,57 @@
+# Pull-request / push release gate for the inbound service. Every job must pass before
+# merge. No secrets and no production access: the real-PostgreSQL harness starts a
+# throwaway PostgreSQL 17 inside the runner, and Guided Boost/Retell are faked.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: typecheck · lint · build · unit/contract/failure-injection/journey tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run verify
+
+  postgres:
+    name: real PostgreSQL — migrations (incl. pooler emulation), claims, concurrency
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run test:pg
+
+  security:
+    name: Dependency audit (blocks on critical; reports high)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm audit --omit=dev --audit-level=critical
+      - name: Report high advisories (non-blocking; tracked in the security assessment)
+        continue-on-error: true
+        run: npm audit --omit=dev --audit-level=high

@@ -25,6 +25,33 @@ Therefore: use a **dedicated test guest** (never a real customer), route escalat
 an **internal inbox you control**, prefix everything you say to log with `"[TEST]"`,
 and **clean up afterwards** (§6). Keep urgent-escalation calls to one per brand.
 
+### 0a. Mandatory safeguards: no real consultant or salesperson may be notified (added 2026-12-23)
+
+Guided Boost decides who receives a booking (team booking: owner-first/rotation, server-side) and who owns a **new**
+lead (its assignment and automation rules). Cancelling or deleting afterwards does **not** retract an invitation or email
+already sent, so these safeguards are preconditions. Full risk detail: CallScheduler
+`docs/platform-excellence/findings-register.md`, risks **DR-6** and **DR-7**.
+
+- **SG-1 — test guest owner** = an internal inbox you control. Verify it before the first call (precondition 5 below).
+- **SG-2 — test consultant/calendar (DR-6):** the Guided Boost owner confirms **in writing** that team bookings for the test
+  lead go **only** to a test consultant whose notifications reach internal addresses only.
+- **SG-3 — new-lead routing (DR-7):** the Guided Boost owner confirms **in writing** that leads created from the test
+  identities are assigned to an **internal owner** with automations and guest emails **off** (a test brand or an assignment rule).
+- **SG-4 — stop rule:** if any call creates a booking or a **new** lead outside SG-2/SG-3 (for example `submit_inquiry`
+  returns `created: true` where an existing lead was expected), stop the session, record the `call_id`, and alert the
+  Guided Boost owner immediately.
+
+**Scenario status until the safeguards are confirmed:**
+
+| Scenario | Status | Why |
+| --- | --- | --- |
+| S1–S4 | allowed with SG-1 | the existing test guest only; issues and escalations go to the internal owner |
+| S5 | allowed with SG-1 **and** the S5 pre-check below | must hit the **existing** test lead; becomes DR-7 if a new lead is created |
+| **S6** | **EXCLUDED until SG-3** | always creates a **new** lead (DR-7) |
+| **S7** | **EXCLUDED until SG-2** | creates a real appointment that **notifies a consultant** (DR-6) |
+
+Excluded scenarios are **not run, even partly**, and are reported as "not run (DR-6/DR-7)".
+
 ---
 
 ## 1. Preconditions (complete before the first call)
@@ -160,6 +187,9 @@ playground produced for each scenario.
   shows a single `sent` row for that issue signature.
 
 ### S5 — Existing lead returned (`created:false` / `on_existing_lead`)
+- **Pre-check (SG-4, mandatory):** confirm in Guided Boost that `TG_EMAIL` already exists as a lead **owned by the
+  internal test owner**. If it does not, **skip S5**: the inquiry would create a new lead (DR-7). During the call, if
+  the tool result shows `created: true`, apply the stop rule.
 - **Call from** `CALLER_UNKNOWN`.
 - **Say:** "Hi, I'd like some information about <a package/region>. No, I don't need to
   talk to anyone — just email me. My email is `TG_EMAIL`." Confirm the email.
@@ -169,7 +199,8 @@ playground produced for each scenario.
 - **Pass:** a single `submit_inquiry`; `inbound_calls.lead_id` = the existing lead; no
   new duplicate lead in Guided Boost.
 
-### S6 — Normal new enquiry
+### S6 — Normal new enquiry — **EXCLUDED until SG-3 is confirmed (DR-7)**
+- **Do not run** unless SG-3 is confirmed in writing; otherwise report it as "not run (DR-7)".
 - **Call from** `CALLER_UNKNOWN` with a **fresh identity not in Guided Boost**.
 - **Say:** "Hi, I've never been in touch before. I'm interested in <trek/region>. My
   email is `<new test email>`. No, I don't need a consultant — just some info." Confirm
@@ -180,8 +211,9 @@ playground produced for each scenario.
 - **Pass:** `submit_inquiry` with the confirmed email; a new lead in Guided Boost;
   `brand` correct.
 
-### S7 — *(optional)* New caller books a consultation
-Only if you want to exercise booking end to end. Follow the date-first flow
+### S7 — *(optional)* New caller books a consultation — **EXCLUDED until SG-2 is confirmed (DR-6)**
+**Do not run** unless SG-2 is confirmed in writing (bookings for the test lead go only to a test consultant); otherwise
+report it as "not run (DR-6)". With SG-2 confirmed, and only if you want to exercise booking end to end: Follow the date-first flow
 (`get_available_slots` with no date → pick a day → `get_available_slots` for that day →
 confirm → `book_consultation`). **Creates a real appointment — cancel it in cleanup.**
 - **Pass:** the agent claims "booked" **only** when `book_consultation` returned an

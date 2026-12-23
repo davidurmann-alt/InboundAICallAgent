@@ -1,0 +1,71 @@
+# Scheduled deeper checks (nightly + on demand). Self-contained: throwaway databases
+# and an in-process fake Guided Boost; nothing reaches a real CRM, Retell or customer.
+name: deep
+
+on:
+  schedule:
+    - cron: '37 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  load:
+    name: Load ramp 1→50 concurrent calls (fails on any error or p95 > 2s)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - env:
+          LEVELS: '1,10,25,50'
+          LOAD_OUT: load.json
+        run: |
+          npx tsx scripts/load/inbound-load.ts
+          node -e "for(const l of require('./load.json').results){if(l.errors>0||l.p95>2000){console.error('FAIL',JSON.stringify(l));process.exit(1)}}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inbound-load
+          path: load.json
+
+  pgbouncer:
+    # Verifies DB-1 (no session state across transactions) and the atomic claims through
+    # a REAL PgBouncer in TRANSACTION mode — the mode Neon's `-pooler` endpoints use.
+    name: claims + migrations through PgBouncer (transaction pooling)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: inbound_test
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-retries 20
+      pgbouncer:
+        image: edoburu/pgbouncer:latest
+        env:
+          DB_HOST: postgres
+          DB_USER: postgres
+          DB_PASSWORD: postgres
+          POOL_MODE: transaction
+          AUTH_TYPE: scram-sha-256
+          MAX_PREPARED_STATEMENTS: '100'
+        ports:
+          - 6432:5432
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Real-PostgreSQL harness THROUGH the pooler
+        env:
+          PG_TEST_URL: postgres://postgres:postgres@localhost:6432/inbound_test
+        run: npx vitest run --config vitest.pg.config.ts src/testing/pg/claims.pg.test.ts
