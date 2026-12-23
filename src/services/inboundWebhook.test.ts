@@ -24,6 +24,22 @@ function startedPayload(now = Date.now()) {
   );
 }
 
+function endedPayload(now = Date.now()) {
+  return signedPayload(
+    {
+      event: 'call_ended',
+      call: {
+        call_id: CALL_ID,
+        end_timestamp: now,
+        duration_ms: 42_000,
+        disconnection_reason: 'user_hangup',
+      },
+    },
+    TEST_API_KEY,
+    now,
+  );
+}
+
 function analyzedPayload(now = Date.now()) {
   return signedPayload(
     {
@@ -245,6 +261,74 @@ describe('processInboundWebhook — lifecycle', () => {
     );
     const result = await processInboundWebhook({ rawBody, signature, apiKey: TEST_API_KEY, now });
     expect(result.status).toBe('ignored');
+  });
+});
+
+describe('processInboundWebhook — lifecycle crash-window (F4)', () => {
+  it('persists call_ended metadata even when a prior delivery marked the event but crashed before the write', async () => {
+    const repo = createInMemoryCallRepository();
+    const now = Date.now();
+    await processInboundWebhook({ ...startedPayload(now), apiKey: TEST_API_KEY, now, repo });
+
+    // Simulate a crashed prior call_ended delivery: the one-shot event mark committed,
+    // but the process died before the field write. (Old code marked BEFORE writing.)
+    await repo.markEventProcessed(CALL_ID, 'call_ended');
+    let record = await repo.getByRetellCallId(CALL_ID);
+    expect(record?.endedAt).toBeUndefined();
+    expect(record?.durationMs).toBeUndefined();
+
+    // The Retell retry: metadata must still be applied despite the pre-existing mark.
+    const result = await processInboundWebhook({
+      ...endedPayload(now),
+      apiKey: TEST_API_KEY,
+      now,
+      repo,
+    });
+
+    expect(result.status).toBe('processed');
+    record = await repo.getByRetellCallId(CALL_ID);
+    expect(record?.status).toBe(CallStatus.ENDED);
+    expect(record?.endedAt).toBeDefined();
+    expect(record?.durationMs).toBe(42_000);
+    expect(record?.disconnectionReason).toBe('user_hangup');
+  });
+
+  it('persists call_started metadata even when the event was already marked (crash before write)', async () => {
+    const repo = createInMemoryCallRepository();
+    const now = Date.now();
+    // A prior call_started delivery created the record and committed the one-shot mark,
+    // then crashed before writing startedAt (old code marked BEFORE writing).
+    await repo.createOrGetInbound({ retellCallId: CALL_ID, inboundNumber: '+12318310814' });
+    await repo.markEventProcessed(CALL_ID, 'call_started');
+    expect((await repo.getByRetellCallId(CALL_ID))?.startedAt).toBeUndefined();
+
+    // The Retell retry must re-apply startedAt despite the pre-existing mark.
+    await processInboundWebhook({ ...startedPayload(now), apiKey: TEST_API_KEY, now, repo });
+
+    const record = await repo.getByRetellCallId(CALL_ID);
+    expect(record?.startedAt).toBeDefined();
+    expect(record?.status).toBe(CallStatus.IN_PROGRESS);
+  });
+
+  it('does not duplicate the CALL_ENDED timeline row on a duplicate delivery (dedup guard intact)', async () => {
+    const repo = createInMemoryCallRepository();
+    const now = Date.now();
+    await processInboundWebhook({ ...startedPayload(now), apiKey: TEST_API_KEY, now, repo });
+
+    await processInboundWebhook({ ...endedPayload(now), apiKey: TEST_API_KEY, now, repo });
+    const second = await processInboundWebhook({
+      ...endedPayload(now),
+      apiKey: TEST_API_KEY,
+      now,
+      repo,
+    });
+
+    expect(second.status).toBe('processed');
+    if (second.status === 'processed') expect(second.changed).toBe(false); // duplicate
+    const record = await repo.getByRetellCallId(CALL_ID);
+    const endedRows = record?.lifecycle.filter((l) => l.event === LifecycleEvent.CALL_ENDED) ?? [];
+    expect(endedRows).toHaveLength(1); // exactly once
+    expect(record?.durationMs).toBe(42_000); // metadata still present
   });
 });
 

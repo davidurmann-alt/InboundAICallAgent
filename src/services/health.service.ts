@@ -37,13 +37,29 @@ export function getLiveness(): LivenessResult {
   };
 }
 
+/**
+ * Upper bound for the readiness DB ping. Render's HTTP health check times out
+ * after 5 s; the pool's own connect timeout is 10 s. Bounding the ping at 2 s
+ * keeps `/health/ready` answering (503) well inside Render's window when the
+ * database is slow or unreachable, matching CallScheduler's readiness check.
+ */
+export const DB_CHECK_TIMEOUT_MS = 2_000;
+
 /** Pings Postgres with a trivial query. Never throws; the connection string is never logged. */
-async function databaseUp(): Promise<boolean> {
+async function databaseUp(timeoutMs: number = DB_CHECK_TIMEOUT_MS): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
   try {
-    await getPool().query('SELECT 1');
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error('database readiness check timed out'));
+      }, timeoutMs);
+    });
+    await Promise.race([getPool().query('SELECT 1'), timeout]);
     return true;
   } catch {
     return false;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 

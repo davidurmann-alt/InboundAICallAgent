@@ -69,6 +69,13 @@ export function buildInquiryInput(record: CallRecord, brand: string): SubmitInbo
   if (record.bookingStatus === BookingStatus.FAILED && record.bookingFailureReason) {
     noteParts.push(`Consultation booking could not be completed: ${record.bookingFailureReason}`);
   }
+  if (record.bookingStatus === BookingStatus.ATTEMPTED && record.bookingFailureReason) {
+    // Phase 3 BOOK-2: an UNCERTAIN booking outcome — the appointment may or may not exist.
+    noteParts.push(
+      'Consultation booking outcome UNCONFIRMED: the booking request may have gone through. ' +
+        'Check the calendar for this lead before re-booking.',
+    );
+  }
   if (record.requestedExistingConsultant) {
     noteParts.push('Caller asked to speak with their existing consultant.');
   }

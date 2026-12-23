@@ -1,5 +1,5 @@
 import type { Request, Response } from 'express';
-import { env } from '../config/env.js';
+import { activePreviousRetellKey, env } from '../config/env.js';
 import { processInboundWebhook } from '../services/inboundWebhook.service.js';
 
 /**
@@ -20,6 +20,7 @@ export async function retellWebhookController(req: Request, res: Response): Prom
     rawBody,
     signature,
     apiKey: env.RETELL_API_KEY,
+    previousApiKey: activePreviousRetellKey(env),
   });
 
   switch (result.status) {

@@ -1,13 +1,18 @@
 import type { Server } from 'node:http';
 import { createApp } from './app.js';
-import { env, databaseEnabled } from './config/env.js';
+import { env, databaseEnabled, retellKeyRotationStatus } from './config/env.js';
 import { logger } from './lib/logger.js';
 import { createShutdownHandler } from './lib/shutdown.js';
 import { runMigrations } from './db/migrate.js';
 import { backfillBrands } from './db/backfillBrands.js';
 import { closePool } from './db/pool.js';
 import { callRepository } from './repositories/callRepository.js';
-import { sweepPendingCrmDeliveries } from './services/crmDelivery.service.js';
+import {
+  sweepFailedInquiries,
+  sweepPendingCrmDeliveries,
+} from './services/crmDelivery.service.js';
+import { sweepFailedIssues } from './services/issue.service.js';
+import { singleFlight } from './lib/singleFlight.js';
 
 /** Handle of the periodic CRM-delivery recovery sweep, cleared on shutdown. */
 let crmDeliverySweepTimer: NodeJS.Timeout | undefined;
@@ -96,6 +101,7 @@ async function start(): Promise<void> {
         port: env.PORT,
         nodeEnv: env.NODE_ENV,
         persistence: databaseEnabled ? 'postgres' : 'memory',
+        retellKeyRotation: retellKeyRotationStatus(env),
       },
       'inbound-caller server listening',
     );
@@ -122,12 +128,28 @@ async function start(): Promise<void> {
  */
 function startCrmDeliverySweep(): void {
   if (!databaseEnabled || !env.CRM_DELIVERY_SWEEP_ENABLED) return;
+  // Each sweep is single-flight (Phase 3 B1): a tick that fires while the previous run
+  // of the same sweep is still in flight is skipped, never run concurrently.
+  const options = {
+    olderThanMs: env.CRM_DELIVERY_RETRY_AFTER_MS,
+    limit: env.CRM_DELIVERY_SWEEP_BATCH,
+  };
+  const crmSweep = singleFlight(() =>
+    sweepPendingCrmDeliveries(callRepository, { leaseMs: env.CRM_DELIVERY_LEASE_MS }, options),
+  );
+  // Recover in-call inquiries whose CRM submission failed (finding F2). Independent of
+  // the note/call-record completion markers, so an inquiry that failed before the call
+  // ever obtained a lead is still re-driven instead of being lost. Idempotent and
+  // retry-safe (Guided Boost dedups inquiries), so it never creates a duplicate lead.
+  const inquirySweep = singleFlight(() => sweepFailedInquiries(callRepository, {}, options));
+  // Durable log_issue redelivery (finding L7). Re-POSTs ONLY definite non-deliveries
+  // (the issue endpoint has no idempotency key); uncertain outcomes are never retried —
+  // they are reaped to a terminal review-needed state and counted. Never throws.
+  const issueSweep = singleFlight(() => sweepFailedIssues(callRepository, {}, options));
   crmDeliverySweepTimer = setInterval(() => {
-    void sweepPendingCrmDeliveries(
-      callRepository,
-      { leaseMs: env.CRM_DELIVERY_LEASE_MS },
-      { olderThanMs: env.CRM_DELIVERY_RETRY_AFTER_MS, limit: env.CRM_DELIVERY_SWEEP_BATCH },
-    );
+    void crmSweep();
+    void inquirySweep();
+    void issueSweep();
   }, env.CRM_DELIVERY_SWEEP_INTERVAL_MS);
   crmDeliverySweepTimer.unref();
   logger.info(

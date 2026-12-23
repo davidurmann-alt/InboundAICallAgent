@@ -1,6 +1,7 @@
 import { pinoHttp } from 'pino-http';
 import type { RequestHandler } from 'express';
 import { logger } from '../lib/logger.js';
+import { dbTimingLogFields } from '../lib/dbTiming.js';
 
 /**
  * Structured access logging.
@@ -23,6 +24,16 @@ export const requestLogger: RequestHandler = pinoHttp({
   autoLogging: {
     ignore: (req) => req.url === '/health' || req.url === '/health/ready',
   },
+  // PERF-4: DB round-trip count and DB milliseconds next to `responseTime` on the
+  // completion line (counts/durations only — never SQL, params or rows).
+  customSuccessObject: (_req, res, val: Record<string, unknown>) => ({
+    ...val,
+    ...dbTimingLogFields(res),
+  }),
+  customErrorObject: (_req, res, _error, val: Record<string, unknown>) => ({
+    ...val,
+    ...dbTimingLogFields(res),
+  }),
   serializers: {
     req: (req: { id: unknown; method: string; url: string }) => ({
       id: req.id,

@@ -86,24 +86,25 @@ describe('submitIssue — server-side duplicate protection', () => {
     expect(submit).toHaveBeenCalledTimes(1);
   });
 
-  it('redelivers after an API timeout and flags a possible duplicate', async () => {
-    // First attempt times out (uncertain) — the issue must NOT be dropped; a retry
-    // re-POSTs and is flagged a possible duplicate, since the first POST may have landed.
+  it('never re-sends after an API timeout (uncertain): the retry is suppressed, not re-POSTed', async () => {
+    // L7-A (changed by owner decision): the first POST timed out, so it MAY already have
+    // created the issue and emailed the agent. The endpoint has no idempotency key, so a
+    // same-call retry must NOT re-POST. The issue is kept for manual review, not dropped.
     const { client: timeoutClient, submit: timeoutSubmit } = clientWithIssueSpy(
       vi.fn().mockRejectedValue(new GuidedBoostError('network', 'request timed out')),
     );
     const first = await submitIssue('call_dedup', repo, ISSUE, { client: timeoutClient });
-    expect(first.outcome).toBe('failed');
+    expect(first.outcome).toBe('uncertain');
     expect(timeoutSubmit).toHaveBeenCalledTimes(1);
 
     const { client: okClient, submit: okSubmit } = clientWithIssueSpy();
     const second = await submitIssue('call_dedup', repo, ISSUE, { client: okClient });
 
-    expect(second.outcome).toBe('sent');
-    expect(okSubmit).toHaveBeenCalledTimes(1); // re-sent, never dropped
-    expect(await lifecycleEvents(repo, 'call_dedup')).toContain(
-      LifecycleEvent.ISSUE_POSSIBLE_DUPLICATE,
-    );
+    expect(second).toMatchObject({ outcome: 'uncertain', suppressed: true });
+    expect(okSubmit).not.toHaveBeenCalled(); // no second Guided Boost request
+    const events = await lifecycleEvents(repo, 'call_dedup');
+    expect(events).toContain(LifecycleEvent.ISSUE_RETRY_SUPPRESSED);
+    expect(events).not.toContain(LifecycleEvent.ISSUE_POSSIBLE_DUPLICATE);
   });
 
   it('a definite (4xx) failure allows a clean retry with no possible-duplicate flag', async () => {

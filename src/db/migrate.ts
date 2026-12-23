@@ -1,17 +1,25 @@
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import type { PoolClient } from 'pg';
 import { getPool, closePool } from './pool.js';
 import { logger } from '../lib/logger.js';
 
 /**
  * Minimal, dependency-free migration runner.
  *
- * Applies every `*.sql` file in `migrations/` (sorted by name) that has not yet
- * been recorded in a `_migrations` bookkeeping table. Each file runs in its own
- * transaction. A session-level advisory lock serializes concurrent runners (e.g.
- * two instances booting at once), so running it at startup is safe and needs no
- * manual step on deploy.
+ * Applies every `*.sql` file in `migrations/` (sorted by name) that has not yet been
+ * recorded in a `_migrations` bookkeeping table, so running it at startup is safe and
+ * needs no manual step on deploy.
+ *
+ * Concurrency + pooler safety (Phase 3 DB-1): each file runs in its OWN transaction
+ * that first takes a TRANSACTION-scoped advisory lock (`pg_advisory_xact_lock`) and then
+ * re-checks `_migrations` under that lock. Concurrent boots therefore serialise and apply
+ * each file exactly once, and nothing session-scoped outlives a transaction. The previous
+ * SESSION lock (`pg_advisory_lock` … `pg_advisory_unlock`) was unsafe behind PgBouncer
+ * transaction pooling (e.g. Neon `-pooler` endpoints): the lock and the unlock could run on
+ * different server connections, leaking the lock so the NEXT boot blocked forever
+ * (reproduced against real PostgreSQL in src/testing/pg/migrations.pg.test.ts).
  *
  * The connection string is never read or logged here — the pool owns it.
  */
@@ -24,51 +32,61 @@ function migrationsDir(): string {
   return fileURLToPath(new URL('../../migrations/', import.meta.url));
 }
 
+type Queryable = Pick<PoolClient, 'query'>;
+
+/** Runs `fn` inside one transaction that holds the migration lock for its duration. */
+async function inLockedTransaction<T>(client: Queryable, fn: () => Promise<T>): Promise<T> {
+  await client.query('BEGIN');
+  try {
+    await client.query('SELECT pg_advisory_xact_lock($1)', [MIGRATION_LOCK_ID]);
+    const result = await fn();
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  }
+}
+
 export async function runMigrations(): Promise<{ applied: string[]; alreadyApplied: number }> {
   const pool = getPool();
   const client = await pool.connect();
   const applied: string[] = [];
+  let alreadyApplied = 0;
 
   try {
-    await client.query('SELECT pg_advisory_lock($1)', [MIGRATION_LOCK_ID]);
-
-    await client.query(
-      `CREATE TABLE IF NOT EXISTS _migrations (
-         name       TEXT PRIMARY KEY,
-         applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
-       )`,
-    );
-
-    const done = await client.query<{ name: string }>('SELECT name FROM _migrations');
-    const seen = new Set(done.rows.map((r) => r.name));
+    await inLockedTransaction(client, async () => {
+      await client.query(
+        `CREATE TABLE IF NOT EXISTS _migrations (
+           name       TEXT PRIMARY KEY,
+           applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+         )`,
+      );
+    });
 
     const dir = migrationsDir();
     const files = (await readdir(dir)).filter((f) => f.endsWith('.sql')).sort();
 
     for (const file of files) {
-      if (seen.has(file)) continue;
       const sql = await readFile(join(dir, file), 'utf8');
-
-      await client.query('BEGIN');
-      try {
+      const didApply = await inLockedTransaction(client, async () => {
+        // Re-checked UNDER the lock: another booting instance may have just applied it.
+        const done = await client.query('SELECT 1 FROM _migrations WHERE name = $1', [file]);
+        if ((done.rowCount ?? 0) > 0) return false;
         await client.query(sql);
         await client.query('INSERT INTO _migrations (name) VALUES ($1)', [file]);
-        await client.query('COMMIT');
-      } catch (error) {
-        await client.query('ROLLBACK');
-        throw error;
+        return true;
+      });
+      if (didApply) {
+        applied.push(file);
+        logger.info({ migration: file }, 'migration applied');
+      } else {
+        alreadyApplied += 1;
       }
-      applied.push(file);
-      logger.info({ migration: file }, 'migration applied');
     }
 
-    return { applied, alreadyApplied: seen.size };
+    return { applied, alreadyApplied };
   } finally {
-    try {
-      await client.query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_ID]);
-    } catch {
-      // best-effort unlock; the session ending releases it anyway
-    }
     client.release();
   }
 }

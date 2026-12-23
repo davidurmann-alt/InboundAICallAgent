@@ -502,6 +502,57 @@ describe('existing caller flow', () => {
     expect(await events(repo)).toContain(LifecycleEvent.EXISTING_LEAD_ISSUE);
   });
 
+  it.each([
+    ['timeout', () => new Error('request timed out')],
+    ['5xx', () => Object.assign(new Error('upstream 503'), { name: 'UpstreamError' })],
+  ])(
+    'log_issue repeated by the agent after an uncertain %s: honest reply, no second Guided Boost request',
+    async (_label, makeError) => {
+      const repo = await seeded('L5');
+      const submitInboundIssue = vi.fn().mockRejectedValueOnce(makeError()).mockResolvedValue({
+        ok: true,
+        lead_id: 'L5',
+        alert_sent: true,
+      });
+      const client = fakeGuidedBoostClient({ submitInboundIssue });
+      const args = { issue: 'My transfer is missing', urgency: 'urgent' };
+
+      const first = await run(TOOL.LOG_ISSUE, args, { repo, client });
+      const second = await run(TOOL.LOG_ISSUE, args, { repo, client });
+      const third = await run(TOOL.LOG_ISSUE, args, { repo, client });
+
+      expect(submitInboundIssue).toHaveBeenCalledTimes(1);
+      for (const r of [first, second, third]) {
+        expect(r.status).toBe('ok');
+        if (r.status === 'ok') {
+          expect(r.payload['logged']).toBe(true);
+          expect(r.payload['delivery']).toBe('unconfirmed');
+          expect(r.payload['escalated']).toBeUndefined(); // never claims an alert went out
+        }
+      }
+      if (second.status === 'ok') expect(second.payload['deduplicated']).toBe(true);
+      expect(await events(repo)).toContain(LifecycleEvent.ISSUE_RETRY_SUPPRESSED);
+    },
+  );
+
+  it('log_issue repeated after a definite rejection is retried and confirmed', async () => {
+    const repo = await seeded('L5');
+    const { GuidedBoostError } = await import('../integrations/guidedBoost/errors.js');
+    const submitInboundIssue = vi
+      .fn()
+      .mockRejectedValueOnce(new GuidedBoostError('client', 'bad request', { status: 400 }))
+      .mockResolvedValue({ ok: true, lead_id: 'L5', alert_sent: true });
+    const client = fakeGuidedBoostClient({ submitInboundIssue });
+    const args = { issue: 'Please call me back about my invoice' };
+
+    const first = await run(TOOL.LOG_ISSUE, args, { repo, client });
+    const second = await run(TOOL.LOG_ISSUE, args, { repo, client });
+
+    expect(submitInboundIssue).toHaveBeenCalledTimes(2);
+    if (first.status === 'ok') expect(first.payload['persisted']).toBe('local');
+    if (second.status === 'ok') expect(second.payload['escalated']).toBe(true);
+  });
+
   it('keeps a known caller who has no resolvable lead (no duplicate lead)', async () => {
     const repo = await seeded();
     const client = identifyClient({ person_key: 'email:ada@x.com', lead: null });

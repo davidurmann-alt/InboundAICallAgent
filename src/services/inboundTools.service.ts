@@ -1,7 +1,8 @@
 import { env, requireGuidedBoostConfig, type Env } from '../config/env.js';
 import { logger } from '../lib/logger.js';
 import { normalizeTimezone } from '../lib/timezone.js';
-import { verifyRetellSignature } from '../integrations/retell/webhookVerify.js';
+import { normalizePhoneToE164 } from '../lib/phone.js';
+import { matchRetellSignature } from '../integrations/retell/webhookVerify.js';
 import {
   addCallNoteArgsSchema,
   bookConsultationArgsSchema,
@@ -60,6 +61,11 @@ export interface ToolRequestInput {
   rawBody: string;
   signature: string | undefined;
   apiKey?: string | undefined;
+  /**
+   * The OLD key during a zero-downtime rotation, already filtered for expiry by
+   * `activePreviousRetellKey()`. Undefined outside a rotation.
+   */
+  previousApiKey?: string | undefined;
   now?: number;
   repo?: CallRepository;
   client?: GuidedBoostClient;
@@ -80,11 +86,19 @@ export async function processToolRequest(input: ToolRequestInput): Promise<ToolR
   if (!apiKey) return { status: 'misconfigured' };
   if (!input.signature) return { status: 'unauthorized' };
 
-  const verified = verifyRetellSignature(input.rawBody, apiKey, input.signature, {
-    timeoutMs: config.RETELL_WEBHOOK_REPLAY_WINDOW_MS,
-    ...(input.now === undefined ? {} : { now: input.now }),
-  });
-  if (!verified) return { status: 'unauthorized' };
+  const keySlot = matchRetellSignature(
+    input.rawBody,
+    input.signature,
+    { primary: apiKey, previous: input.previousApiKey },
+    {
+      timeoutMs: config.RETELL_WEBHOOK_REPLAY_WINDOW_MS,
+      ...(input.now === undefined ? {} : { now: input.now }),
+    },
+  );
+  if (keySlot === null) return { status: 'unauthorized' };
+  if (keySlot === 'previous') {
+    logger.warn({ keySlot, route: 'tools' }, 'retell signature verified with PREVIOUS api key');
+  }
 
   let json: unknown;
   try {
@@ -179,6 +193,28 @@ function gbClient(injected: GuidedBoostClient | undefined): GuidedBoostClient | 
 
 // --- tools -------------------------------------------------------------------
 
+/**
+ * The ONLY lead a tool may read or write: the lead the SERVER resolved for this call
+ * (via identify_caller / submit_inquiry). The model's `lead_id` arg is untrusted input —
+ * a caller can talk the agent into passing anyone's id — so it is accepted only when it
+ * equals the call's own lead; any other value is refused and logged (SEC-2 / SEC-3).
+ */
+function resolveCallLead(
+  record: CallRecord,
+  argLeadId: string | undefined,
+  tool: string,
+): { leadId: string } | { refused: 'no_lead' | 'foreign_lead' } {
+  if (!record.leadId) return { refused: 'no_lead' };
+  if (argLeadId !== undefined && argLeadId !== record.leadId) {
+    logger.warn(
+      { retellCallId: record.retellCallId, tool },
+      'tool refused a lead id that is not this call\u2019s own lead',
+    );
+    return { refused: 'foreign_lead' };
+  }
+  return { leadId: record.leadId };
+}
+
 async function identifyCallerTool(
   rawArgs: Record<string, unknown>,
   record: CallRecord,
@@ -186,8 +222,16 @@ async function identifyCallerTool(
   client: GuidedBoostClient | undefined,
 ): Promise<Record<string, unknown>> {
   const args = identifyCallerArgsSchema.safeParse(rawArgs);
-  const phone =
-    args.success && args.data.phone_number ? args.data.phone_number : record.callerNumber;
+  // SEC-1: only the TELECOM caller id (from Retell, server-side) can VERIFY a caller.
+  // A number the caller merely says (the model's `phone_number` arg) may still be used
+  // to IDENTIFY them, but Guided Boost can only judge the number we send it, so a
+  // spoken number must never count as phone verification. An unparseable spoken
+  // number falls back to the caller id instead of silently skipping the lookup.
+  const callerId = normalizePhoneToE164(record.callerNumber ?? null);
+  const spoken =
+    args.success && args.data.phone_number ? normalizePhoneToE164(args.data.phone_number) : null;
+  const phone = spoken !== null && spoken !== callerId ? spoken : (callerId ?? undefined);
+  const phoneIsCallerId = callerId !== null && phone === callerId;
   // A CONFIRMED email lets the agent re-identify a caller whose NUMBER was unknown
   // (the Dec 5 failure: known guest calling from an unrecognised phone). Guided Boost
   // matches on phone OR email, so both are passed when available.
@@ -199,11 +243,15 @@ async function identifyCallerTool(
   // ONE authoritative Guided Boost call resolves identity, owner, newest lead,
   // booking/consultation state and phone-verification together. Brand is resolved
   // from the DIALED number; `phone` (below) is the caller's OWN number.
-  const identity = await identifyCaller(phone, {
+  const looked = await identifyCaller(phone, {
     ...(client ? { client } : {}),
     brand: record.brand,
     ...(email ? { email } : {}),
   });
+  // Honour Guided Boost's phone verification ONLY when the number it judged is the
+  // telecom caller id. Otherwise the caller is at most identified, never verified, and
+  // booking/trip/payment details stay withheld below.
+  const identity = { ...looked, verifiedByPhone: looked.verifiedByPhone && phoneIsCallerId };
   const known = identity.known;
 
   const patch: Parameters<CallRepository['update']>[1] = { callerType: identity.callerType };
@@ -224,6 +272,7 @@ async function identifyCallerTool(
     callerType: identity.callerType,
     matched: known,
     verifiedByPhone: identity.verifiedByPhone,
+    phoneSource: phone === undefined ? 'none' : phoneIsCallerId ? 'caller_id' : 'spoken',
     hasBooking: identity.hasBooking,
     hasConsultation: identity.hasExistingConsultation,
   });
@@ -302,8 +351,17 @@ async function getLeadTool(
   client: GuidedBoostClient | undefined,
 ): Promise<Record<string, unknown>> {
   const args = getLeadArgsSchema.safeParse(rawArgs);
-  const leadId = args.success ? args.data.lead_id : record.leadId;
-  if (!leadId) return { found: false, error: 'No lead id is available for this call.' };
+  const scope = resolveCallLead(record, args.success ? args.data.lead_id : undefined, 'get_lead');
+  if ('refused' in scope) {
+    return {
+      found: false,
+      error:
+        scope.refused === 'no_lead'
+          ? 'No lead id is available for this call.'
+          : 'I can only look up the record for this caller.',
+    };
+  }
+  const { leadId } = scope;
 
   const gb = gbClient(client);
   if (!gb) return { found: false, error: 'Lead lookup is unavailable right now.' };
@@ -403,10 +461,20 @@ async function updateLeadTool(
   const args = updateLeadArgsSchema.safeParse(rawArgs);
   if (!args.success) return { updated: false, error: 'Some provided details were invalid.' };
 
-  const leadId = args.data.lead_id ?? record.leadId;
-  if (!leadId) {
-    return { updated: false, error: 'No lead to update yet; identify or create the lead first.' };
+  const scope = resolveCallLead(record, args.data.lead_id, 'update_lead');
+  if ('refused' in scope) {
+    // The caller's details are still kept on THIS call's record; only the CRM write to
+    // a lead that is not this caller's own is refused.
+    await repo.mergeCollectedInfo(record.retellCallId, collectedFrom(args.data));
+    return {
+      updated: false,
+      error:
+        scope.refused === 'no_lead'
+          ? 'No lead to update yet; identify or create the lead first.'
+          : 'I can only update this caller’s own record.',
+    };
   }
+  const { leadId } = scope;
 
   // Always keep the locally-collected info, even if Guided Boost is unavailable.
   await repo.mergeCollectedInfo(record.retellCallId, collectedFrom(args.data));
@@ -451,8 +519,17 @@ async function addCallNoteTool(
   const args = addCallNoteArgsSchema.safeParse(rawArgs);
   if (!args.success) return { added: false, error: 'A note is required.' };
 
-  const leadId = args.data.lead_id ?? record.leadId;
-  if (!leadId) return { added: false, error: 'No lead to attach the note to yet.' };
+  const scope = resolveCallLead(record, args.data.lead_id, 'add_call_note');
+  if ('refused' in scope) {
+    return {
+      added: false,
+      error:
+        scope.refused === 'no_lead'
+          ? 'No lead to attach the note to yet.'
+          : 'I can only add notes to this caller’s own record.',
+    };
+  }
+  const { leadId } = scope;
 
   const gb = gbClient(client);
   if (!gb) return { added: false, error: 'Notes are unavailable right now.' };
@@ -544,10 +621,47 @@ async function bookTool(
     };
   }
 
-  await repo.update(record.retellCallId, {
-    bookingStatus: BookingStatus.ATTEMPTED,
-    consultationRequested: true,
-  });
+  // In-call booking idempotency: if a consultation was already CONFIRMED earlier in
+  // THIS call, do not place a second booking. A retried or replayed book_consultation
+  // (a Retell retry, or a replay within the signature window) after a successful booking
+  // must return the existing appointment, never create a duplicate. The fresh-availability
+  // re-check inside bookConsultation cannot prevent a double-book on its own, because the
+  // just-booked slot can still appear available (CRM availability can lag), so the only
+  // reliable guard is the call's own persisted booking state.
+  if (record.bookingStatus === BookingStatus.CONFIRMED && record.appointmentId) {
+    return {
+      booked: true,
+      already_booked: true,
+      appointment_id: record.appointmentId,
+      meeting_type: args.data.meeting_type,
+      reason: 'This consultation is already booked, so I won’t create a duplicate.',
+    };
+  }
+
+  // Atomically claim THE booking for this call (Phase 3 BOOK-2). The appointment POST
+  // is not idempotent: a racing duplicate (a Retell retry while the first booking is in
+  // flight) or a retry after an UNCERTAIN failure (the appointment may already exist)
+  // must not book again. Only one claimant proceeds; everyone else stands down.
+  const claimed = await repo.claimBooking(record.retellCallId);
+  if (!claimed) {
+    const current = await repo.getByRetellCallId(record.retellCallId);
+    if (current?.bookingStatus === BookingStatus.CONFIRMED && current.appointmentId) {
+      return {
+        booked: true,
+        already_booked: true,
+        appointment_id: current.appointmentId,
+        meeting_type: args.data.meeting_type,
+        reason: 'This consultation is already booked, so I won’t create a duplicate.',
+      };
+    }
+    return {
+      booked: false,
+      booking_in_progress: true,
+      reason:
+        'This consultation booking is already being confirmed. Do not try to book again — tell the customer it will be finalised and they will receive a confirmation shortly.',
+    };
+  }
+  await repo.update(record.retellCallId, { consultationRequested: true });
   await repo.recordLifecycle(record.retellCallId, LifecycleEvent.CONSULTATION_REQUESTED, {});
   await repo.recordLifecycle(record.retellCallId, LifecycleEvent.BOOKING_ATTEMPTED, {
     meetingType: args.data.meeting_type,
@@ -587,6 +701,20 @@ async function bookTool(
 
   // Not booked: record WHY, so the agent can fall back to capturing the inquiry
   // (submit_inquiry) without losing the request. Never reports success.
+  if (result.uncertain === true) {
+    // The appointment MAY exist (timeout / 5xx / unreadable 2xx): keep the claim HELD as
+    // ATTEMPTED so no retry can create a duplicate, and record it for operator review.
+    await repo.update(record.retellCallId, {
+      bookingFailureReason: result.reason.slice(0, 200),
+    });
+    await repo.recordLifecycle(record.retellCallId, LifecycleEvent.BOOKING_FAILED, {
+      uncertain: true,
+    });
+    await repo.recordLifecycle(record.retellCallId, LifecycleEvent.CONSULTATION_NOT_BOOKED, {
+      uncertain: true,
+    });
+    return { ...result, booking_in_progress: true };
+  }
   await repo.update(record.retellCallId, {
     bookingStatus: BookingStatus.FAILED,
     bookingFailureReason: result.reason.slice(0, 200),
@@ -622,8 +750,12 @@ async function submitInquiryTool(
   if (data.consultation_requested === true) patch.consultationRequested = true;
   if (Object.keys(patch).length > 0) await repo.update(record.retellCallId, patch);
 
+  // The caller is on the line: use the INTERACTIVE client (8s, no retries), never the
+  // default retried client (up to 40s+ of dead air on a slow CRM). A failed inquiry is
+  // recovered by the redelivery sweep, so failing fast here loses nothing (Phase 3 O1).
+  const interactive = gbClient(client);
   const result = await submitInquiry(record.retellCallId, repo, {
-    ...(client ? { client } : {}),
+    ...(interactive ? { client: interactive } : {}),
     brand: record.brand,
   });
 
@@ -674,6 +806,22 @@ async function logIssueTool(
     { issue, kind, urgency: urgent ? 'urgent' : 'normal' },
     { ...(client ? { client } : {}), brand: record.brand },
   );
+
+  if (result.outcome === 'uncertain') {
+    // The issue MAY already have reached the team (an uncertain delivery, now or earlier
+    // in this call). It is never re-sent automatically — a re-send could duplicate the
+    // agent's email — and is held for manual review. Reassure without claiming a fresh
+    // alert, and steer the agent away from asking the caller to repeat it.
+    return {
+      logged: true,
+      delivery: 'unconfirmed',
+      ...(result.suppressed === true ? { deduplicated: true } : {}),
+      urgent,
+      message: urgent
+        ? 'I’ve passed this to our team as urgent — they’ll follow up as a priority. There’s no need to repeat it.'
+        : 'I’ve passed this to our team to follow up — there’s no need to repeat it.',
+    };
+  }
 
   if (result.outcome === 'failed') {
     // Preserved locally for retry; the agent still gives a reassuring response.

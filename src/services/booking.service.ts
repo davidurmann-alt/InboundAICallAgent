@@ -90,7 +90,17 @@ export type BookResult =
       starts_at_local?: string;
       meeting_type: MeetingType;
     }
-  | { booked: false; reason: string; needs_timezone?: true };
+  | {
+      booked: false;
+      reason: string;
+      needs_timezone?: true;
+      /**
+       * True when the appointment write failed with an UNCERTAIN outcome (timeout /
+       * transport / 5xx): the appointment MAY already exist in Guided Boost, so the
+       * caller must never book again automatically (Phase 3 BOOK-2).
+       */
+      uncertain?: true;
+    };
 
 export interface BookingDeps {
   /** Injected for tests; otherwise an interactive (short-timeout) client is built. */
@@ -272,18 +282,31 @@ export async function bookConsultation(
       notes: input.note,
     });
   } catch (error) {
-    // Uncertain / failed upstream: never claim success, never auto-rebook.
-    const uncertain = error instanceof GuidedBoostError && error.retryable;
+    // Never claim success, never auto-rebook. The appointment POST is not idempotent, so
+    // classify like the issue path (Phase 3 BOOK-3): a timeout / transport error / 5xx,
+    // an unreadable or appointment-less 2xx (`contract`) and any unexpected throw MAY
+    // have created the appointment → UNCERTAIN (held, never re-booked). Only a request
+    // Guided Boost provably rejected (4xx / 401 / 403 / 404 / 429 / unsupported) is a
+    // DEFINITE non-booking that a clean retry may attempt again.
+    const uncertain =
+      error instanceof GuidedBoostError
+        ? error.kind === 'server' || error.kind === 'network' || error.kind === 'contract'
+        : true;
     logger.error(
       { leadId: input.leadId, uncertain, err: errName(error) },
       'booking: appointment write failed',
     );
-    return {
-      booked: false,
-      reason: uncertain
-        ? 'The booking is still being confirmed. Tell the customer it will be finalised and they will get a confirmation shortly; do not try to book again.'
-        : 'I could not complete the booking just now. Take the customer’s details for follow-up.',
-    };
+    return uncertain
+      ? {
+          booked: false,
+          uncertain: true,
+          reason:
+            'The booking is still being confirmed. Tell the customer it will be finalised and they will get a confirmation shortly; do not try to book again.',
+        }
+      : {
+          booked: false,
+          reason: 'I could not complete the booking just now. Take the customer’s details for follow-up.',
+        };
   }
 
   if (!result.appointmentId) {

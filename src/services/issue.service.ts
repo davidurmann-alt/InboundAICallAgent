@@ -1,5 +1,5 @@
 import { logger } from '../lib/logger.js';
-import { LifecycleEvent, type CallRecord } from '../domain/call.js';
+import { ISSUE_STALE_CLAIM_MS, LifecycleEvent, type CallRecord } from '../domain/call.js';
 import { GuidedBoostClient } from '../integrations/guidedBoost/client.js';
 import type {
   IssueKind,
@@ -22,11 +22,12 @@ export const DEFAULT_ISSUE_LEASE_MS = 60_000;
  * Whether a failed issue POST leaves the outcome UNCERTAIN — i.e. Guided Boost MAY
  * have created the issue and emailed the agent even though we saw an error. Timeouts,
  * transport errors and 5xx responses are uncertain; so is a `contract` error, which
- * means Guided Boost returned a (likely 2xx) body we could not read. For these we keep
- * the attempt on record and free only the lease, so a redelivery is flagged a possible
- * duplicate rather than silently re-sent or silently dropped. A 4xx / 429 / auth /
- * not-found / unsupported error (and an `ok:false` body) means the request was rejected
- * and NOT delivered — safe to forget so a clean retry re-POSTs with no duplicate risk.
+ * means Guided Boost returned a (likely 2xx) body we could not read. For these the
+ * attempt is marked `uncertain` and is NEVER re-sent automatically — not by a same-call
+ * retry, not by the sweep — because the endpoint has no idempotency key; it is kept for
+ * manual review instead of being silently dropped. A 4xx / 429 / auth / not-found /
+ * unsupported error (and an `ok:false` body) means the request was rejected and NOT
+ * delivered — marked `failed`, so a clean retry may re-POST within the attempt cap.
  */
 function isUncertainIssueFailure(error: unknown): boolean {
   if (error instanceof GuidedBoostError) {
@@ -55,7 +56,14 @@ export interface SubmitIssueParams {
 }
 
 export interface SubmitIssueResult {
-  outcome: 'sent' | 'failed';
+  /**
+   * `sent` — Guided Boost accepted it (or it was deduplicated onto a sent / in-flight
+   * submission). `failed` — definitely NOT delivered (kept locally; a clean retry is
+   * allowed within the attempt cap). `uncertain` — it MAY already have been delivered
+   * (an uncertain failure now, or an earlier one); it is never re-sent automatically and
+   * is held for manual review. The caller must not claim a fresh alert for `uncertain`.
+   */
+  outcome: 'sent' | 'failed' | 'uncertain';
   leadId?: string;
   alertSent?: boolean;
   leadCreated?: boolean;
@@ -65,6 +73,11 @@ export interface SubmitIssueResult {
    * duplicate agent notification was sent. The caller must NOT claim a fresh alert.
    */
   deduplicated?: boolean;
+  /**
+   * True when NO Guided Boost request was made for this submission because an earlier
+   * attempt for the same issue is uncertain, or definite rejections hit the attempt cap.
+   */
+  suppressed?: boolean;
 }
 
 export interface SubmitIssueDeps {
@@ -147,8 +160,37 @@ export async function submitIssue(
   // a different signature and claims independently.
   const signature = issueSignature(params.kind, params.urgency, params.issue);
   const leaseMs = deps.leaseMs ?? DEFAULT_ISSUE_LEASE_MS;
-  const claim = await repo.claimIssueDelivery(retellCallId, signature, leaseMs, deps.now);
+  // The payload is persisted on the ledger row so a failed delivery can be rebuilt and
+  // re-POSTed after the call ends / the process restarts (durable redelivery, L7).
+  const claim = await repo.claimIssueDelivery(
+    retellCallId,
+    signature,
+    leaseMs,
+    { issue: params.issue, kind: params.kind, urgency: params.urgency },
+    deps.now,
+  );
   if (!claim.claimed) {
+    if (claim.refusal === 'uncertain') {
+      // An earlier attempt for this exact issue MAY already have created it and emailed
+      // the agent (uncertain failure, or a crashed/expired in-flight POST). The endpoint
+      // has no idempotency key, so a re-send could duplicate it: never re-send. The issue
+      // stays on the ledger for manual review.
+      await repo.recordLifecycle(retellCallId, LifecycleEvent.ISSUE_RETRY_SUPPRESSED, {
+        kind: params.kind,
+        urgent,
+        reason: 'uncertain_prior_attempt',
+      });
+      return { outcome: 'uncertain', deduplicated: true, suppressed: true };
+    }
+    if (claim.refusal === 'exhausted') {
+      // Definitely rejected too many times: stop sending; keep it for manual review.
+      await repo.recordLifecycle(retellCallId, LifecycleEvent.ISSUE_RETRY_SUPPRESSED, {
+        kind: params.kind,
+        urgent,
+        reason: 'attempts_exhausted',
+      });
+      return { outcome: 'failed', suppressed: true };
+    }
     // An earlier or concurrent submission of this exact issue already holds the claim
     // or has been sent. Do NOT POST again; report deduplicated without a fresh alert.
     await repo.recordLifecycle(retellCallId, LifecycleEvent.ISSUE_DEDUPLICATED, {
@@ -156,16 +198,6 @@ export async function submitIssue(
       urgent,
     });
     return { outcome: 'sent', deduplicated: true };
-  }
-  if (claim.possibleDuplicate) {
-    // We reclaimed a lease from an earlier attempt whose outcome was uncertain. The
-    // single-shot endpoint has no dedup key, so re-sending may duplicate the agent
-    // email — record that honestly. We still re-send: never silently drop the issue.
-    await repo.recordLifecycle(retellCallId, LifecycleEvent.ISSUE_POSSIBLE_DUPLICATE, {
-      kind: params.kind,
-      urgent,
-      reason: 'uncertain_prior_attempt',
-    });
   }
 
   // The persisted call-record brand is the source of truth; an explicit dep wins.
@@ -175,26 +207,31 @@ export async function submitIssue(
   try {
     result = await client.submitInboundIssue(input);
   } catch (error) {
-    // Release the claim so the issue is not stuck. On an UNCERTAIN failure keep the
-    // attempt on record (free the lease only) so a redelivery is flagged a possible
-    // duplicate; on a DEFINITE non-delivery forget it so a clean retry re-POSTs.
-    if (isUncertainIssueFailure(error)) {
+    // End the claim. An UNCERTAIN failure may have landed: mark it 'uncertain' so it is
+    // never re-sent (in-call or by the sweep). A DEFINITE non-delivery is marked
+    // 'failed' so a clean retry may re-POST within the attempt cap.
+    const uncertain = isUncertainIssueFailure(error);
+    if (uncertain) {
       await repo.releaseIssueDeliveryLease(retellCallId, signature);
     } else {
       await repo.abandonIssueDelivery(retellCallId, signature);
     }
     logger.error(
-      { retellCallId, err: error instanceof Error ? error.name : 'unknown' },
-      'issue submit failed; retained locally for retry',
+      { retellCallId, err: error instanceof Error ? error.name : 'unknown', uncertain },
+      uncertain
+        ? 'issue submit outcome uncertain; held for review, never auto-resent'
+        : 'issue submit rejected; retained locally for retry',
     );
-    return recordFailure(repo, retellCallId, params, urgent);
+    await recordFailure(repo, retellCallId, params, urgent);
+    return { outcome: uncertain ? 'uncertain' : 'failed' };
   }
 
   if (result.ok !== true) {
     // Guided Boost answered but did not create the issue: a definite non-delivery, so
-    // forget the attempt and let a clean retry re-POST without duplicate risk.
+    // a clean retry may re-POST without duplicate risk.
     await repo.abandonIssueDelivery(retellCallId, signature);
-    return recordFailure(repo, retellCallId, params, urgent);
+    await recordFailure(repo, retellCallId, params, urgent);
+    return { outcome: 'failed' };
   }
 
   // Delivered. Mark the dedup terminal FIRST and best-effort, before any other write, so
@@ -230,7 +267,6 @@ export async function submitIssue(
       alertSent,
       leadCreated,
       ...(result.lead_id ? { leadId: result.lead_id } : {}),
-      ...(claim.possibleDuplicate ? { possibleDuplicate: true } : {}),
     }),
   );
   if (urgent) {
@@ -252,13 +288,172 @@ export async function submitIssue(
   };
 }
 
-/** Preserves the issue locally and marks the CRM operation failed (for retry). */
+// --- Durable redelivery (finding L7) ---------------------------------------------
+
+const ISSUE_KINDS: ReadonlySet<string> = new Set<IssueKind>([
+  'question',
+  'existing_booking',
+  'wants_consultant',
+  'complaint',
+  'other',
+]);
+const ISSUE_URGENCIES: ReadonlySet<string> = new Set<IssueUrgency>(['normal', 'urgent']);
+
+export interface IssueRedeliverySweepOptions {
+  /** Only re-drive deliveries idle for at least this long (cadence + no live-call race). */
+  olderThanMs?: number;
+  /** Max deliveries to re-drive per sweep. */
+  limit?: number;
+  /** A `claimed` row older than this is a crashed attempt → terminal `uncertain`. */
+  staleClaimMs?: number;
+  /** Clock override (ms epoch) for deterministic tests. */
+  now?: number;
+}
+
+export interface IssueRedeliverySweepResult {
+  /** Crashed in-flight claims moved to the terminal `uncertain` state this run. */
+  reaped: number;
+  /** Definitely-failed deliveries re-driven this run. */
+  attempted: number;
+  /** Of those, re-POSTed and accepted by Guided Boost this run. */
+  delivered: number;
+  /** Deliveries now needing a human (uncertain, exhausted or aged out); -1 if unreadable. */
+  needsReview: number;
+}
+
+/**
+ * Durable recovery for `log_issue` deliveries that failed DURING the call (finding L7).
+ *
+ * Guided Boost's issue endpoint has NO idempotency key — it is single-shot and emails the
+ * agent — so this sweep re-drives ONLY deliveries whose every attempt was a DEFINITE
+ * non-delivery (4xx / 429 / auth / `ok:false`): the issue was provably never created, so a
+ * re-POST cannot duplicate it. Anything with an UNCERTAIN outcome (timeout / 5xx /
+ * unreadable body / a crashed in-flight POST) may already have landed and is NEVER
+ * auto-retried; it is held in a terminal review-needed state and counted, so a human can
+ * verify in Guided Boost before re-sending.
+ *
+ * Each re-drive goes through {@link submitIssue}, so it reuses the whole existing safety
+ * net unchanged: the atomic claim (a concurrent in-call retry or a second sweep instance
+ * stands down instead of double-POSTing), the definite/uncertain failure classification,
+ * the sent marker, and the lead/owner adoption. Bounded by `ISSUE_REDELIVERY_MAX_ATTEMPTS`
+ * and `ISSUE_REDELIVERY_MAX_AGE_MS` (enforced in the repository query); idle-gated; never
+ * throws.
+ */
+export async function sweepFailedIssues(
+  repo: CallRepository,
+  deps: { client?: GuidedBoostClient; brand?: string } = {},
+  options: IssueRedeliverySweepOptions = {},
+): Promise<IssueRedeliverySweepResult> {
+  const olderThanMs = options.olderThanMs ?? 60_000;
+  const limit = options.limit ?? 50;
+  const staleClaimMs = options.staleClaimMs ?? ISSUE_STALE_CLAIM_MS;
+  const result: IssueRedeliverySweepResult = {
+    reaped: 0,
+    attempted: 0,
+    delivered: 0,
+    needsReview: -1,
+  };
+
+  // 1. Crashed in-flight attempts → terminal 'uncertain' (state change only; no POST).
+  try {
+    result.reaped = await repo.reapStaleIssueClaims(staleClaimMs, options.now);
+    if (result.reaped > 0) {
+      logger.warn(
+        { reaped: result.reaped },
+        'issue redelivery: crashed in-flight deliveries marked uncertain (may have landed; needs review)',
+      );
+    }
+  } catch (error) {
+    logger.error({ err: errInfo(error) }, 'issue redelivery: stale-claim reap failed');
+  }
+
+  // 2. Re-drive DEFINITE failures only.
+  try {
+    const pending = await repo.findRedeliverableIssues(olderThanMs, limit, options.now);
+    for (const item of pending) {
+      if (!ISSUE_KINDS.has(item.kind) || !ISSUE_URGENCIES.has(item.urgency)) {
+        // Defensive: a persisted value outside the contract is never sent.
+        logger.warn(
+          { retellCallId: item.retellCallId },
+          'issue redelivery: persisted payload has an unknown kind/urgency; skipped',
+        );
+        continue;
+      }
+      result.attempted += 1;
+      try {
+        const sent = await submitIssue(
+          item.retellCallId,
+          repo,
+          {
+            issue: item.issue,
+            kind: item.kind as IssueKind,
+            urgency: item.urgency as IssueUrgency,
+          },
+          {
+            ...(deps.client ? { client: deps.client } : {}),
+            ...(deps.brand ? { brand: deps.brand } : {}),
+            ...(options.now !== undefined ? { now: options.now } : {}),
+          },
+        );
+        const delivered = sent.outcome === 'sent' && sent.deduplicated !== true;
+        if (delivered) result.delivered += 1;
+        await safePersist(item.retellCallId, 'issue_redelivery_lifecycle', () =>
+          repo.recordLifecycle(item.retellCallId, LifecycleEvent.ISSUE_REDELIVERY_ATTEMPTED, {
+            kind: item.kind,
+            urgent: item.urgency === 'urgent',
+            outcome: delivered
+              ? 'sent'
+              : sent.outcome === 'uncertain'
+                ? 'uncertain'
+                : sent.deduplicated === true
+                  ? 'deduplicated'
+                  : 'failed',
+          }),
+        );
+      } catch (error) {
+        logger.error(
+          { retellCallId: item.retellCallId, err: error instanceof Error ? error.name : 'unknown' },
+          'issue redelivery: item failed',
+        );
+      }
+    }
+    if (result.attempted > 0) {
+      logger.info(
+        { attempted: result.attempted, delivered: result.delivered },
+        'issue redelivery sweep complete',
+      );
+    }
+  } catch (error) {
+    logger.error({ err: errInfo(error) }, 'issue redelivery: query failed');
+  }
+
+  // 3. Observability: how many deliveries need a human (never auto-retried).
+  try {
+    result.needsReview = await repo.countIssuesNeedingReview(options.now);
+    if (result.needsReview > 0) {
+      logger.warn(
+        { needsReview: result.needsReview },
+        'issue deliveries need manual review (uncertain outcome, exhausted or aged out) — verify in Guided Boost before re-sending',
+      );
+    }
+  } catch (error) {
+    logger.error({ err: errInfo(error) }, 'issue redelivery: review count failed');
+  }
+
+  return result;
+}
+
+function errInfo(error: unknown): { name: string; message: string } | 'unknown' {
+  return error instanceof Error ? { name: error.name, message: error.message } : 'unknown';
+}
+
+/** Preserves the issue locally and records the CRM failure in the call's trace. */
 async function recordFailure(
   repo: CallRepository,
   retellCallId: string,
   params: SubmitIssueParams,
   urgent: boolean,
-): Promise<SubmitIssueResult> {
+): Promise<void> {
   await repo.recordError(retellCallId, 'issue submit failed');
   await repo.recordLifecycle(retellCallId, LifecycleEvent.EXISTING_LEAD_ISSUE, {
     kind: params.kind,
@@ -268,5 +463,4 @@ async function recordFailure(
   await repo.recordLifecycle(retellCallId, LifecycleEvent.CRM_UPDATE_FAILED, {
     reason: 'issue_submit',
   });
-  return { outcome: 'failed' };
 }

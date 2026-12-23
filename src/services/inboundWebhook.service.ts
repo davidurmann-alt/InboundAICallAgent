@@ -1,7 +1,7 @@
 import { env, type Env } from '../config/env.js';
 import { logger } from '../lib/logger.js';
 import { maskPhone } from '../lib/phone.js';
-import { verifyRetellSignature } from '../integrations/retell/webhookVerify.js';
+import { matchRetellSignature } from '../integrations/retell/webhookVerify.js';
 import {
   inboundHookSchema,
   isLifecycleEvent,
@@ -41,6 +41,11 @@ export interface InboundWebhookInput {
   rawBody: string;
   signature: string | undefined;
   apiKey?: string | undefined;
+  /**
+   * The OLD key during a zero-downtime rotation, already filtered for expiry by
+   * `activePreviousRetellKey()`. Undefined outside a rotation.
+   */
+  previousApiKey?: string | undefined;
   now?: number;
   repo?: CallRepository;
   config?: Env;
@@ -79,12 +84,21 @@ export async function processInboundWebhook(
     return { status: 'unauthorized' };
   }
 
-  const verified = verifyRetellSignature(input.rawBody, apiKey, input.signature, {
-    timeoutMs: config.RETELL_WEBHOOK_REPLAY_WINDOW_MS,
-    ...(input.now === undefined ? {} : { now: input.now }),
-  });
-  if (!verified) {
+  const keySlot = matchRetellSignature(
+    input.rawBody,
+    input.signature,
+    { primary: apiKey, previous: input.previousApiKey },
+    {
+      timeoutMs: config.RETELL_WEBHOOK_REPLAY_WINDOW_MS,
+      ...(input.now === undefined ? {} : { now: input.now }),
+    },
+  );
+  if (keySlot === null) {
     return { status: 'unauthorized' };
+  }
+  if (keySlot === 'previous') {
+    // Rotation telemetry: must fall to zero before the old key is removed.
+    logger.warn({ keySlot, route: 'webhook' }, 'retell signature verified with PREVIOUS api key');
   }
 
   let json: unknown;
@@ -203,26 +217,31 @@ async function handleLifecycleEvent(
     return handleCallAnalyzed(retellCallId, call, repo, crmClient);
   }
 
-  // Idempotency: apply each (non-analyzed) event type at most once per call.
-  const first = await repo.markEventProcessed(retellCallId, event);
-  if (!first) {
-    logger.debug({ event, retellCallId }, 'duplicate inbound webhook event ignored');
-    return { status: 'processed', event, retellCallId, changed: false };
-  }
-
+  // Idempotency, crash-safe ordering (finding F4): the field writes (startedAt / endedAt /
+  // durationMs / disconnectionReason) and the monotonic status advance run on EVERY delivery
+  // BEFORE the one-shot event mark — exactly as handleCallAnalyzed does. They are idempotent
+  // (last-writer-wins on identical webhook values; advanceStatus never downgrades), so a crash
+  // between the mark and the writes can no longer strand the fields: the next Retell retry
+  // re-applies them. Only the append-only lifecycle audit rows are gated by the mark, so the
+  // timeline is still written exactly once and the dedup guard is NOT weakened.
   if (event === 'call_started') {
-    await repo.recordLifecycle(retellCallId, LifecycleEvent.INBOUND_RECEIVED, {
-      inboundNumber: call.to_number ?? null,
-    });
     await repo.advanceStatus(retellCallId, CallStatus.IN_PROGRESS);
     const patch: Parameters<CallRepository['update']>[1] = {};
     if (call.start_timestamp) patch.startedAt = new Date(call.start_timestamp).toISOString();
     await repo.update(retellCallId, patch);
-    await repo.recordLifecycle(retellCallId, LifecycleEvent.CALL_STARTED, {
-      agentId: call.agent_id ?? null,
-    });
-    logger.info({ event, retellCallId }, 'inbound call started');
-    return { status: 'processed', event, retellCallId, changed: true };
+    const first = await repo.markEventProcessed(retellCallId, event);
+    if (first) {
+      await repo.recordLifecycle(retellCallId, LifecycleEvent.INBOUND_RECEIVED, {
+        inboundNumber: call.to_number ?? null,
+      });
+      await repo.recordLifecycle(retellCallId, LifecycleEvent.CALL_STARTED, {
+        agentId: call.agent_id ?? null,
+      });
+      logger.info({ event, retellCallId }, 'inbound call started');
+    } else {
+      logger.debug({ event, retellCallId }, 'duplicate call_started re-applied idempotently');
+    }
+    return { status: 'processed', event, retellCallId, changed: first };
   }
 
   if (event === 'call_ended') {
@@ -232,15 +251,22 @@ async function handleLifecycleEvent(
     if (typeof call.duration_ms === 'number') patch.durationMs = call.duration_ms;
     if (call.disconnection_reason) patch.disconnectionReason = call.disconnection_reason;
     await repo.update(retellCallId, patch);
-    await repo.recordLifecycle(retellCallId, LifecycleEvent.CALL_ENDED, {
-      disconnectionReason: call.disconnection_reason ?? null,
-    });
-    logger.info({ event, retellCallId }, 'inbound call ended');
-    return { status: 'processed', event, retellCallId, changed: true };
+    const first = await repo.markEventProcessed(retellCallId, event);
+    if (first) {
+      await repo.recordLifecycle(retellCallId, LifecycleEvent.CALL_ENDED, {
+        disconnectionReason: call.disconnection_reason ?? null,
+      });
+      logger.info({ event, retellCallId }, 'inbound call ended');
+    } else {
+      logger.debug({ event, retellCallId }, 'duplicate call_ended re-applied idempotently');
+    }
+    return { status: 'processed', event, retellCallId, changed: first };
   }
 
-  // Only call_started / call_ended reach here; call_analyzed returned above.
-  return { status: 'processed', event, retellCallId, changed: true };
+  // Only call_started / call_ended reach here; call_analyzed returned above. Mark unknown
+  // lifecycle events once for the audit trail.
+  const first = await repo.markEventProcessed(retellCallId, event);
+  return { status: 'processed', event, retellCallId, changed: first };
 }
 
 /**

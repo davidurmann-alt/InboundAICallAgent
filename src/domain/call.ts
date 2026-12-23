@@ -51,14 +51,28 @@ export const LifecycleEvent = {
    */
   ISSUE_DEDUPLICATED: 'ISSUE_DEDUPLICATED',
   /**
-   * An issue was re-submitted after an earlier attempt for the same (call, issue)
-   * ended in an UNCERTAIN outcome (timeout / 5xx / unreadable response). The Guided
-   * Boost issue endpoint is single-shot with no dedup key, so that earlier attempt MAY
-   * already have created the issue + emailed the agent: this records that a duplicate
-   * notification is possible. Delivery is at-least-once for an uncertain outcome —
-   * preferred over silently dropping an existing guest's escalation.
+   * LEGACY — no longer emitted. Before L7-A an issue was re-POSTed after an UNCERTAIN
+   * earlier attempt and this flagged the possible duplicate. Uncertain deliveries are now
+   * never re-sent (see ISSUE_RETRY_SUPPRESSED); the name is kept so historical trace rows
+   * still read correctly.
    */
   ISSUE_POSSIBLE_DUPLICATE: 'ISSUE_POSSIBLE_DUPLICATE',
+  /**
+   * A `log_issue` for an issue already attempted in this call was NOT sent to Guided
+   * Boost: either an earlier attempt's outcome is UNCERTAIN (timeout / 5xx / unreadable
+   * body / crashed or expired in-flight POST — it may already have created the issue and
+   * emailed the agent, and the endpoint has no idempotency key), or definite rejections
+   * have reached the attempt cap. Detail `reason`: `uncertain_prior_attempt` |
+   * `attempts_exhausted`. The issue stays on record for manual review.
+   */
+  ISSUE_RETRY_SUPPRESSED: 'ISSUE_RETRY_SUPPRESSED',
+  /**
+   * The durable redelivery sweep re-POSTed an issue AFTER the call, because its last
+   * attempt was a DEFINITE non-delivery (Guided Boost provably never created it) and no
+   * earlier attempt had an uncertain outcome. Detail carries the outcome. Uncertain
+   * deliveries are never redelivered this way (the issue endpoint has no idempotency key).
+   */
+  ISSUE_REDELIVERY_ATTEMPTED: 'ISSUE_REDELIVERY_ATTEMPTED',
   CALL_COMPLETED: 'CALL_COMPLETED',
   ERROR: 'ERROR',
 } as const;
@@ -131,6 +145,40 @@ export const InquiryStatus = {
 } as const;
 
 export type InquiryStatusName = (typeof InquiryStatus)[keyof typeof InquiryStatus];
+
+/**
+ * How long after a call was first created the inquiry-redelivery sweep keeps retrying a
+ * FAILED in-call inquiry. A permanently-failing inquiry ages out of the sweep after this
+ * (it stays FAILED locally and visible in the trace) instead of retrying forever or
+ * starving the per-sweep limit. 24 hours.
+ */
+export const INQUIRY_REDELIVERY_MAX_AGE_MS = 86_400_000;
+
+/**
+ * How long after a call was created the issue-redelivery sweep keeps re-driving a
+ * DEFINITELY-failed `log_issue` delivery (a definite non-delivery is safe to re-POST —
+ * Guided Boost provably never created the issue). After this it ages out and is surfaced
+ * for manual review instead of retrying forever. 24 hours. Uncertain outcomes are NEVER
+ * auto-retried (the issue endpoint has no idempotency key, so a re-POST could duplicate
+ * the agent email) — they go straight to the review-needed state.
+ */
+export const ISSUE_REDELIVERY_MAX_AGE_MS = 86_400_000;
+
+/**
+ * Hard cap on the number of delivery attempts (in-call + durable redeliveries) for one
+ * issue signature. Once reached the issue is no longer auto-redelivered and is surfaced
+ * for manual review — a bound so a persistently-rejecting issue cannot be retried forever.
+ */
+export const ISSUE_REDELIVERY_MAX_ATTEMPTS = 8;
+
+/**
+ * A `claimed` issue-delivery row older than this is a CRASHED in-flight attempt: a claim
+ * is held only across one Guided Boost POST (seconds; the client times out far sooner),
+ * never across the call. The sweep moves such rows to the terminal `uncertain` state (the
+ * POST may have landed) so they are surfaced for review and never auto-re-POSTed. 10 min —
+ * far beyond the 60s claim lease, so an in-flight attempt is never reaped.
+ */
+export const ISSUE_STALE_CLAIM_MS = 10 * 60_000;
 
 /** How urgent the caller's issue is (existing-caller flow). */
 export const Urgency = {

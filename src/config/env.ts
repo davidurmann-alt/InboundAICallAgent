@@ -96,6 +96,23 @@ const envSchema = z.object({
    */
   RETELL_API_KEY: optionalString(),
 
+  /**
+   * ZERO-DOWNTIME KEY ROTATION ONLY. The OLD Retell API key, accepted for
+   * signature verification (never used for outbound API calls) until
+   * `RETELL_API_KEY_PREVIOUS_UNTIL`. Leave unset outside a rotation. Boot fails
+   * (value-free error) if it is set without a valid expiry, equals the primary
+   * key, or is set without a primary key. Never logged.
+   */
+  RETELL_API_KEY_PREVIOUS: optionalString(),
+
+  /**
+   * ISO-8601 instant WITH an explicit offset (e.g. `2027-01-05T00:00:00Z`) after
+   * which `RETELL_API_KEY_PREVIOUS` is ignored. Must be at most
+   * RETELL_PREVIOUS_KEY_MAX_WINDOW_MS (14 days) ahead at boot, so a forgotten
+   * old key cannot stay valid indefinitely. Not secret.
+   */
+  RETELL_API_KEY_PREVIOUS_UNTIL: optionalString(),
+
   /** Id of the configured Retell inbound agent. Informational for now. */
   RETELL_AGENT_ID: optionalString(),
 
@@ -205,7 +222,7 @@ export type Env = z.infer<typeof envSchema>;
  * Parses an environment-like object. Exported for tests; application code should
  * use the `env` singleton below.
  */
-export function parseEnv(source: NodeJS.ProcessEnv): Env {
+export function parseEnv(source: NodeJS.ProcessEnv, now: number = Date.now()): Env {
   const result = envSchema.safeParse(source);
 
   if (!result.success) {
@@ -218,7 +235,85 @@ export function parseEnv(source: NodeJS.ProcessEnv): Env {
     throw new Error(`Invalid environment configuration:\n${details}`);
   }
 
+  const rotationIssues = retellKeyRotationIssues(result.data, now);
+  if (rotationIssues.length > 0) {
+    // Same value-free style as above: names and rules only, never key material.
+    throw new Error(
+      `Invalid environment configuration:\n${rotationIssues.map((m) => `  - ${m}`).join('\n')}`,
+    );
+  }
+
   return result.data;
+}
+
+/** Longest a previous (old) Retell key may remain acceptable: 14 days. */
+export const RETELL_PREVIOUS_KEY_MAX_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+
+/** ISO-8601 with a mandatory `Z` or `±hh:mm` offset (no ambiguous local times). */
+const ISO_WITH_OFFSET = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+
+/** Parses `RETELL_API_KEY_PREVIOUS_UNTIL` to epoch ms, or null when invalid/absent. */
+export function parsePreviousKeyUntil(value: string | undefined): number | null {
+  if (value === undefined || !ISO_WITH_OFFSET.test(value)) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Cross-field rules for a key rotation, checked at boot. An already-EXPIRED
+ * window is deliberately NOT an error (a restart after the window must not take
+ * the service down); the previous key is simply inactive then.
+ */
+export function retellKeyRotationIssues(
+  source: Pick<Env, 'RETELL_API_KEY' | 'RETELL_API_KEY_PREVIOUS' | 'RETELL_API_KEY_PREVIOUS_UNTIL'>,
+  now: number = Date.now(),
+): string[] {
+  const previous = source.RETELL_API_KEY_PREVIOUS;
+  if (previous === undefined) return [];
+
+  const issues: string[] = [];
+  if (!source.RETELL_API_KEY) {
+    issues.push('RETELL_API_KEY_PREVIOUS: set without RETELL_API_KEY (the new primary key)');
+  } else if (previous === source.RETELL_API_KEY) {
+    issues.push('RETELL_API_KEY_PREVIOUS: must differ from RETELL_API_KEY');
+  }
+  const until = parsePreviousKeyUntil(source.RETELL_API_KEY_PREVIOUS_UNTIL);
+  if (until === null) {
+    issues.push(
+      'RETELL_API_KEY_PREVIOUS_UNTIL: required with RETELL_API_KEY_PREVIOUS; ISO-8601 with an explicit offset, e.g. 2027-01-05T00:00:00Z',
+    );
+  } else if (until - now > RETELL_PREVIOUS_KEY_MAX_WINDOW_MS) {
+    issues.push('RETELL_API_KEY_PREVIOUS_UNTIL: must be at most 14 days in the future');
+  }
+  return issues;
+}
+
+/**
+ * The previous Retell key, ONLY while its rotation window is open; otherwise
+ * undefined. Evaluated per request so the key stops verifying at the expiry
+ * instant without a restart.
+ */
+export function activePreviousRetellKey(
+  source: Pick<Env, 'RETELL_API_KEY' | 'RETELL_API_KEY_PREVIOUS' | 'RETELL_API_KEY_PREVIOUS_UNTIL'> = env,
+  now: number = Date.now(),
+): string | undefined {
+  const previous = source.RETELL_API_KEY_PREVIOUS;
+  if (previous === undefined || previous === source.RETELL_API_KEY) return undefined;
+  const until = parsePreviousKeyUntil(source.RETELL_API_KEY_PREVIOUS_UNTIL);
+  if (until === null || now >= until) return undefined;
+  return previous;
+}
+
+/** Value-free rotation status for the startup log (no key material). */
+export function retellKeyRotationStatus(
+  source: Pick<Env, 'RETELL_API_KEY' | 'RETELL_API_KEY_PREVIOUS' | 'RETELL_API_KEY_PREVIOUS_UNTIL'> = env,
+  now: number = Date.now(),
+): { previousKeyConfigured: boolean; previousKeyActive: boolean; previousKeyUntil: string | null } {
+  return {
+    previousKeyConfigured: source.RETELL_API_KEY_PREVIOUS !== undefined,
+    previousKeyActive: activePreviousRetellKey(source, now) !== undefined,
+    previousKeyUntil: source.RETELL_API_KEY_PREVIOUS_UNTIL ?? null,
+  };
 }
 
 export const env: Env = parseEnv(process.env);

@@ -6,6 +6,7 @@ import { router } from './routes/index.js';
 import { retellWebhookRouter } from './routes/retell.routes.js';
 import { requestId } from './middleware/requestId.js';
 import { requestLogger } from './middleware/requestLogger.js';
+import { dbTimingMiddleware } from './lib/dbTiming.js';
 import { notFoundHandler } from './middleware/notFound.js';
 import { errorHandler } from './middleware/errorHandler.js';
 
@@ -47,6 +48,7 @@ export function createApp(): Express {
   app.use(cors(buildCorsOptions()));
 
   app.use(requestId);
+  app.use(dbTimingMiddleware);
   app.use(requestLogger);
 
   // Retell webhook is mounted BEFORE the global JSON parser: it needs the raw

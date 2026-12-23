@@ -1,10 +1,20 @@
 import { describe, expect, it, vi } from 'vitest';
-import { deliverInboundCrm, sweepPendingCrmDeliveries } from './crmDelivery.service.js';
+import {
+  deliverInboundCrm,
+  sweepFailedInquiries,
+  sweepPendingCrmDeliveries,
+} from './crmDelivery.service.js';
 import {
   createInMemoryCallRepository,
   type CallRepository,
 } from '../repositories/callRepository.js';
-import { CallOutcome, CallStatus, LifecycleEvent } from '../domain/call.js';
+import {
+  CallOutcome,
+  CallStatus,
+  InquiryStatus,
+  INQUIRY_REDELIVERY_MAX_AGE_MS,
+  LifecycleEvent,
+} from '../domain/call.js';
 import { fakeGuidedBoostClient } from '../testing/helpers.js';
 
 const CALL_ID = 'call_crmdelivery';
@@ -248,6 +258,104 @@ describe('sweepPendingCrmDeliveries', () => {
     const result = await sweepPendingCrmDeliveries(repo, { client }, { olderThanMs: 60_000 });
 
     expect(result.attempted).toBe(0);
+  });
+});
+
+describe('sweepFailedInquiries — failed-inquiry redelivery (F2)', () => {
+  /** An ANALYZED call whose in-call inquiry delivery FAILED (retained locally). */
+  async function failedInquiryRecord(
+    repo: CallRepository,
+    opts: { callId?: string; leadId?: string } = {},
+  ): Promise<string> {
+    const callId = await analyzedRecord(repo, opts);
+    await repo.update(callId, { inquiryStatus: InquiryStatus.FAILED });
+    return callId;
+  }
+
+  it('re-drives an idle FAILED inquiry (no lead captured) and marks it SENT, adopting the lead', async () => {
+    const repo = createInMemoryCallRepository();
+    // The silent-loss case: inquiry failed before any lead was obtained.
+    await failedInquiryRecord(repo);
+    const submitInboundInquiry = vi.fn().mockResolvedValue({
+      ok: true,
+      lead_id: 'L-new',
+      person_id: null,
+      person_key: null,
+      created: true,
+      known_person: false,
+      owner: null,
+    });
+    const client = fakeGuidedBoostClient({ submitInboundInquiry });
+
+    // A future `now` pushes the record past the idle threshold (it was just updated).
+    const future = Date.now() + 10 * 60_000;
+    const result = await sweepFailedInquiries(repo, { client }, { olderThanMs: 60_000, now: future });
+
+    expect(result).toEqual({ attempted: 1, delivered: 1 });
+    expect(submitInboundInquiry).toHaveBeenCalledTimes(1);
+    const record = await repo.getByRetellCallId(CALL_ID);
+    expect(record?.inquiryStatus).toBe(InquiryStatus.SENT);
+    expect(record?.leadId).toBe('L-new'); // the newly-created lead is adopted — not lost
+  });
+
+  it('ignores an inquiry that already succeeded (SENT)', async () => {
+    const repo = createInMemoryCallRepository();
+    await analyzedRecord(repo, { leadId: 'L1', callId: 'call_sent' });
+    await repo.update('call_sent', { inquiryStatus: InquiryStatus.SENT });
+    const submitInboundInquiry = vi.fn();
+    const client = fakeGuidedBoostClient({ submitInboundInquiry });
+
+    const result = await sweepFailedInquiries(
+      repo,
+      { client },
+      { olderThanMs: 60_000, now: Date.now() + 10 * 60_000 },
+    );
+
+    expect(result.attempted).toBe(0);
+    expect(submitInboundInquiry).not.toHaveBeenCalled();
+  });
+
+  it('does not pick up a FAILED inquiry that is still fresh (avoids racing a live call)', async () => {
+    const repo = createInMemoryCallRepository();
+    await failedInquiryRecord(repo, { callId: 'call_fresh' });
+    const client = fakeGuidedBoostClient();
+
+    // now is the present; the record was just updated, so it is younger than olderThanMs.
+    const result = await sweepFailedInquiries(repo, { client }, { olderThanMs: 60_000 });
+
+    expect(result.attempted).toBe(0);
+  });
+
+  it('retains the inquiry as FAILED when redelivery fails again (bounded retry, no data loss)', async () => {
+    const repo = createInMemoryCallRepository();
+    await failedInquiryRecord(repo);
+    const submitInboundInquiry = vi.fn().mockRejectedValue(new Error('gb still down'));
+    const client = fakeGuidedBoostClient({ submitInboundInquiry });
+
+    const result = await sweepFailedInquiries(
+      repo,
+      { client },
+      { olderThanMs: 60_000, now: Date.now() + 10 * 60_000 },
+    );
+
+    expect(result).toEqual({ attempted: 1, delivered: 0 });
+    expect(submitInboundInquiry).toHaveBeenCalledTimes(1);
+    const record = await repo.getByRetellCallId(CALL_ID);
+    expect(record?.inquiryStatus).toBe(InquiryStatus.FAILED); // retained for the next sweep
+  });
+
+  it('ages a permanently-failing inquiry out of the sweep after the max-age window', async () => {
+    const repo = createInMemoryCallRepository();
+    await failedInquiryRecord(repo);
+    const submitInboundInquiry = vi.fn();
+    const client = fakeGuidedBoostClient({ submitInboundInquiry });
+
+    // `now` is past the max-age window relative to the record's creation.
+    const beyond = Date.now() + INQUIRY_REDELIVERY_MAX_AGE_MS + 10 * 60_000;
+    const result = await sweepFailedInquiries(repo, { client }, { olderThanMs: 60_000, now: beyond });
+
+    expect(result.attempted).toBe(0);
+    expect(submitInboundInquiry).not.toHaveBeenCalled();
   });
 });
 

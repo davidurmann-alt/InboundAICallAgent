@@ -3,6 +3,7 @@ import type { GuidedBoostClient } from '../integrations/guidedBoost/client.js';
 import type { CallRepository } from '../repositories/callRepository.js';
 import { finalizeCrmUpdate, type CrmUpdateDeps } from './crmUpdate.service.js';
 import { sendCallRecord } from './callRecord.service.js';
+import { submitInquiry } from './inquiry.service.js';
 
 /**
  * Durable, recoverable, concurrency-safe delivery of the end-of-call CRM push: the
@@ -151,6 +152,55 @@ export async function sweepPendingCrmDeliveries(
     // Surface the message, not just the name: the previous `name`-only log rendered
     // every failure as the useless string "error", hiding a deterministic query bug.
     logger.error({ err: errInfo(error) }, 'crm delivery sweep: query failed');
+  }
+
+  return { attempted, delivered };
+}
+
+/**
+ * Recovery sweep for FAILED in-call inquiries (finding F2).
+ *
+ * A `submit_inquiry` that failed during the call (CRM down / timeout / transient) leaves
+ * `inquiryStatus = FAILED` with the inquiry retained locally. Nothing re-sends it: the CRM
+ * delivery path (above) re-drives only the end-of-call note + call-record, and if the call
+ * never obtained a lead, the end-of-call note is skipped (`no_lead`) and its completion
+ * marker is set anyway — so the captured NEW LEAD would be lost to the CRM entirely.
+ *
+ * This re-drives `submitInquiry`, which is retry-safe: the Guided Boost inquiry API dedups
+ * identical/recent inquiries (within ~30 min) and treats `created:false` as success, so a
+ * resend never creates a duplicate lead. On success `submitInquiry` flips the record to
+ * `inquiryStatus = SENT` (and adopts the returned lead), so the call drops out of the sweep.
+ * A permanently-failing inquiry ages out after `INQUIRY_REDELIVERY_MAX_AGE_MS` (see the
+ * repository query) rather than retrying forever. Bounded, idle-gated, and never throws.
+ */
+export async function sweepFailedInquiries(
+  repo: CallRepository,
+  deps: { client?: GuidedBoostClient } = {},
+  options: CrmDeliverySweepOptions = {},
+): Promise<{ attempted: number; delivered: number }> {
+  const olderThanMs = options.olderThanMs ?? 60_000;
+  const limit = options.limit ?? 50;
+  let attempted = 0;
+  let delivered = 0;
+
+  try {
+    const pending = await repo.findFailedInquiries(olderThanMs, limit, options.now);
+    for (const retellCallId of pending) {
+      attempted += 1;
+      try {
+        const result = await submitInquiry(
+          retellCallId,
+          repo,
+          deps.client ? { client: deps.client } : {},
+        );
+        if (result.outcome === 'sent') delivered += 1;
+      } catch (error) {
+        logger.error({ retellCallId, err: errName(error) }, 'inquiry redelivery sweep: item failed');
+      }
+    }
+    if (attempted > 0) logger.info({ attempted, delivered }, 'inquiry redelivery sweep complete');
+  } catch (error) {
+    logger.error({ err: errInfo(error) }, 'inquiry redelivery sweep: query failed');
   }
 
   return { attempted, delivered };

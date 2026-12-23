@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import {
   CALL_STATUS_RANK,
+  INQUIRY_REDELIVERY_MAX_AGE_MS,
+  ISSUE_REDELIVERY_MAX_AGE_MS,
+  ISSUE_REDELIVERY_MAX_ATTEMPTS,
   LifecycleEvent,
   type BookingStatusName,
   type CallOutcomeName,
@@ -20,6 +23,8 @@ import type {
   CallRecordPatch,
   CreateInboundInput,
   IssueClaimResult,
+  IssuePayload,
+  RedeliverableIssue,
 } from './callRepository.js';
 
 /**
@@ -302,40 +307,96 @@ export class PostgresCallRepository implements CallRepository {
     );
   }
 
+  async claimBooking(retellCallId: string): Promise<boolean> {
+    // Single atomic statement: concurrent claimers serialise on the row lock and the
+    // WHERE is re-checked against the winner's committed version, so exactly one wins.
+    const { rowCount } = await getPool().query(
+      `UPDATE inbound_calls
+          SET booking_status = 'ATTEMPTED', updated_at = now()
+        WHERE retell_call_id = $1
+          AND booking_status IN ('NONE', 'FAILED')`,
+      [retellCallId],
+    );
+    return (rowCount ?? 0) === 1;
+  }
+
   async claimIssueDelivery(
     retellCallId: string,
     signature: string,
     leaseMs: number,
+    payload: IssuePayload,
     now: number = Date.now(),
   ): Promise<IssueClaimResult> {
-    // Atomic insert-or-reclaim keyed by (retell_call_id, signature). A fresh row is
-    // inserted on the first attempt; a repeat conflicts and reclaims ONLY when the
-    // prior attempt is not already sent and its lease has lapsed (NULL after a clean
-    // release, or older than the lease). A live claim or a sent row leaves the WHERE
-    // false, so no row is returned and the caller stands down. Concurrent claimers
-    // serialize on the row lock, so exactly one reclaims.
-    //
-    // Instants are computed in JS and bound as timestamptz, as elsewhere here: lease
-    // arithmetic across two untyped bind parameters trips "unknown - unknown"
-    // (SQLSTATE 42725). `attempts >= 2` means a prior attempt existed → possible dup.
+    // 1. Atomic insert-or-reclaim keyed by (retell_call_id, signature), payload persisted.
+    //    A fresh row is inserted on the first attempt. On conflict the row is reclaimed
+    //    ONLY when its last attempt was a clean DEFINITE rejection ('failed', never
+    //    uncertain) under the attempt cap — the one state in which a POST provably cannot
+    //    duplicate an issue Guided Boost already created. Every other state leaves the
+    //    WHERE false: no row is returned and the caller stands down. Concurrent claimers
+    //    serialise on the conflicting row's lock and the WHERE is re-checked against the
+    //    winner's committed version, so exactly one worker can hold the claim.
+    //    Instants are computed in JS and bound as timestamptz (lease arithmetic across
+    //    untyped binds trips "unknown - unknown", SQLSTATE 42725).
     const claimAt = new Date(now);
-    const reclaimBefore = new Date(now - leaseMs);
-    const { rows, rowCount } = await getPool().query<{ attempts: number }>(
-      `INSERT INTO inbound_issue_deliveries (retell_call_id, signature, status, claimed_at, attempts)
-            VALUES ($1, $2, 'claimed', $3, 1)
+    const expiredBefore = new Date(now - leaseMs);
+    const claim = await getPool().query(
+      `INSERT INTO inbound_issue_deliveries
+              (retell_call_id, signature, status, claimed_at, attempts, issue, kind, urgency, updated_at, uncertain)
+            VALUES ($1, $2, 'claimed', $3, 1, $4, $5, $6, $3, false)
        ON CONFLICT (retell_call_id, signature) DO UPDATE
             SET status = 'claimed',
                 claimed_at = $3,
-                attempts = inbound_issue_deliveries.attempts + 1
-          WHERE inbound_issue_deliveries.status <> 'sent'
-            AND (inbound_issue_deliveries.claimed_at IS NULL
-                 OR inbound_issue_deliveries.claimed_at < $4)
+                attempts = inbound_issue_deliveries.attempts + 1,
+                issue = EXCLUDED.issue,
+                kind = EXCLUDED.kind,
+                urgency = EXCLUDED.urgency,
+                updated_at = $3
+          WHERE inbound_issue_deliveries.status = 'failed'
+            AND inbound_issue_deliveries.uncertain = false
+            AND inbound_issue_deliveries.attempts < $7
        RETURNING attempts`,
-      [retellCallId, signature, claimAt, reclaimBefore],
+      [
+        retellCallId,
+        signature,
+        claimAt,
+        payload.issue,
+        payload.kind,
+        payload.urgency,
+        ISSUE_REDELIVERY_MAX_ATTEMPTS,
+      ],
     );
-    const claimed = (rowCount ?? 0) === 1;
-    const attempts = rows[0]?.attempts ?? 0;
-    return { claimed, possibleDuplicate: claimed && attempts >= 2 };
+    if ((claim.rowCount ?? 0) === 1) return { claimed: true };
+
+    // 2. Refused. An EXPIRED/crashed in-flight claim may have reached Guided Boost: it is
+    //    never reclaimed — this guarded update moves it to the terminal 'uncertain' state.
+    //    Two workers racing here serialise on the row lock; the loser's WHERE re-checks
+    //    against 'uncertain' and is a no-op. A live claim is left untouched.
+    const expired = await getPool().query(
+      `UPDATE inbound_issue_deliveries
+          SET status = 'uncertain', uncertain = true, claimed_at = NULL, updated_at = $3
+        WHERE retell_call_id = $1 AND signature = $2
+          AND status = 'claimed'
+          AND (claimed_at IS NULL OR claimed_at < $4)`,
+      [retellCallId, signature, claimAt, expiredBefore],
+    );
+    if ((expired.rowCount ?? 0) === 1) return { claimed: false, refusal: 'uncertain' };
+
+    // 3. Read the (now settled) state only to report WHY. Never authorises a POST.
+    const { rows } = await getPool().query<{ status: string; uncertain: boolean; attempts: number }>(
+      `SELECT status, uncertain, attempts FROM inbound_issue_deliveries
+        WHERE retell_call_id = $1 AND signature = $2`,
+      [retellCallId, signature],
+    );
+    const row = rows[0];
+    if (row?.status === 'sent') return { claimed: false, refusal: 'sent' };
+    if (row?.uncertain === true || row?.status === 'uncertain') {
+      return { claimed: false, refusal: 'uncertain' };
+    }
+    if (row?.status === 'failed' && row.attempts >= ISSUE_REDELIVERY_MAX_ATTEMPTS) {
+      return { claimed: false, refusal: 'exhausted' };
+    }
+    // A live claim, or a state that moved between statements: stand down (safe — no POST).
+    return { claimed: false, refusal: 'in_flight' };
   }
 
   async markIssueDeliverySent(
@@ -344,26 +405,93 @@ export class PostgresCallRepository implements CallRepository {
     now: number = Date.now(),
   ): Promise<void> {
     await getPool().query(
-      `UPDATE inbound_issue_deliveries SET status = 'sent', sent_at = $3
+      `UPDATE inbound_issue_deliveries SET status = 'sent', sent_at = $3, updated_at = $3
          WHERE retell_call_id = $1 AND signature = $2`,
       [retellCallId, signature, new Date(now)],
     );
   }
 
   async releaseIssueDeliveryLease(retellCallId: string, signature: string): Promise<void> {
+    // UNCERTAIN outcome: mark 'uncertain' so NO later claim (in-call or sweep) ever
+    // re-POSTs it (a re-POST could duplicate the agent email). Only ends a live claim.
     await getPool().query(
-      `UPDATE inbound_issue_deliveries SET claimed_at = NULL
-         WHERE retell_call_id = $1 AND signature = $2 AND status <> 'sent'`,
+      `UPDATE inbound_issue_deliveries
+          SET status = 'uncertain', uncertain = true, claimed_at = NULL, updated_at = now()
+         WHERE retell_call_id = $1 AND signature = $2 AND status = 'claimed'`,
       [retellCallId, signature],
     );
   }
 
   async abandonIssueDelivery(retellCallId: string, signature: string): Promise<void> {
+    // DEFINITE non-delivery: mark 'failed' and KEEP the row + payload so a clean retry
+    // (in-call or the durable redelivery sweep) can re-POST with no duplicate risk. Only
+    // ends a live claim: if another worker already marked an expired claim 'uncertain',
+    // that conservative state wins.
     await getPool().query(
-      `DELETE FROM inbound_issue_deliveries
-         WHERE retell_call_id = $1 AND signature = $2 AND status <> 'sent'`,
+      `UPDATE inbound_issue_deliveries
+          SET status = 'failed', claimed_at = NULL, updated_at = now()
+         WHERE retell_call_id = $1 AND signature = $2 AND status = 'claimed'`,
       [retellCallId, signature],
     );
+  }
+
+  async findRedeliverableIssues(
+    olderThanMs: number,
+    limit: number,
+    now: number = Date.now(),
+  ): Promise<RedeliverableIssue[]> {
+    const idleCutoff = new Date(now - olderThanMs);
+    const minCreated = new Date(now - ISSUE_REDELIVERY_MAX_AGE_MS);
+    const { rows } = await getPool().query<{
+      retell_call_id: string;
+      issue: string;
+      kind: string;
+      urgency: string;
+    }>(
+      `SELECT retell_call_id, issue, kind, urgency
+         FROM inbound_issue_deliveries
+        WHERE status = 'failed'
+          AND uncertain = false
+          AND issue IS NOT NULL AND kind IS NOT NULL AND urgency IS NOT NULL
+          AND attempts < $1
+          AND created_at >= $2
+          AND updated_at < $3
+        ORDER BY updated_at ASC
+        LIMIT $4`,
+      [ISSUE_REDELIVERY_MAX_ATTEMPTS, minCreated, idleCutoff, limit],
+    );
+    return rows.map((r) => ({
+      retellCallId: r.retell_call_id,
+      issue: r.issue,
+      kind: r.kind,
+      urgency: r.urgency,
+    }));
+  }
+
+  async countIssuesNeedingReview(now: number = Date.now()): Promise<number> {
+    const minCreated = new Date(now - ISSUE_REDELIVERY_MAX_AGE_MS);
+    const { rows } = await getPool().query<{ count: number }>(
+      `SELECT count(*)::int AS count
+         FROM inbound_issue_deliveries
+        WHERE issue IS NOT NULL
+          AND (status = 'uncertain'
+               OR (status = 'failed'
+                   AND (uncertain OR attempts >= $1 OR created_at < $2)))`,
+      [ISSUE_REDELIVERY_MAX_ATTEMPTS, minCreated],
+    );
+    return Number(rows[0]?.count ?? 0);
+  }
+
+  async reapStaleIssueClaims(staleMs: number, now: number = Date.now()): Promise<number> {
+    const { rowCount } = await getPool().query(
+      `UPDATE inbound_issue_deliveries
+          SET status = 'uncertain', uncertain = true, claimed_at = NULL, updated_at = $2
+        WHERE status = 'claimed'
+          AND claimed_at IS NOT NULL
+          AND claimed_at < $1`,
+      [new Date(now - staleMs), new Date(now)],
+    );
+    return rowCount ?? 0;
   }
 
   async findCrmDeliveryPending(
@@ -384,6 +512,28 @@ export class PostgresCallRepository implements CallRepository {
         ORDER BY updated_at ASC
         LIMIT $2`,
       [cutoff, limit],
+    );
+    return rows.map((r) => r.retell_call_id);
+  }
+
+  async findFailedInquiries(
+    olderThanMs: number,
+    limit: number,
+    now: number = Date.now(),
+  ): Promise<string[]> {
+    // Idle + max-age cutoffs computed in JS and passed as typed timestamptz params
+    // (see findCrmDeliveryPending for why SQL-side arithmetic across binds was avoided).
+    const cutoff = new Date(now - olderThanMs);
+    const minCreated = new Date(now - INQUIRY_REDELIVERY_MAX_AGE_MS);
+    const { rows } = await getPool().query<{ retell_call_id: string }>(
+      `SELECT retell_call_id FROM inbound_calls
+        WHERE status IN ('ENDED', 'ANALYZED')
+          AND inquiry_status = 'FAILED'
+          AND created_at >= $1
+          AND updated_at < $2
+        ORDER BY updated_at ASC
+        LIMIT $3`,
+      [minCreated, cutoff, limit],
     );
     return rows.map((r) => r.retell_call_id);
   }

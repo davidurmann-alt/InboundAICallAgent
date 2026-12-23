@@ -72,3 +72,45 @@ export function verifyRetellSignature(
 
   return timingSafeEqual(expected, provided);
 }
+
+/** Which configured key verified a request. Logged; the key itself never is. */
+export type RetellKeySlot = 'primary' | 'previous';
+
+/**
+ * The keys a Retell signature may be verified against.
+ *
+ * `previous` exists ONLY for zero-downtime API-key rotation: while the webhook
+ * badge is moved from the old key to the new one, Retell may sign with either.
+ * Callers must pass `previous` only while its configured rotation window is open
+ * (see `activePreviousRetellKey` in config/env.ts) — this function does not
+ * know about expiry.
+ */
+export interface RetellVerificationKeys {
+  primary: string;
+  previous?: string | undefined;
+}
+
+/**
+ * Dual-key verification: returns the slot whose key verified the signature, or
+ * `null` (fail closed). The primary key is always tried first; the previous key
+ * is tried only when it is present and differs from the primary. Each attempt is
+ * the full constant-time `verifyRetellSignature` (replay window included).
+ */
+export function matchRetellSignature(
+  rawBody: string,
+  signature: string,
+  keys: RetellVerificationKeys,
+  options: VerifyOptions = {},
+  verify: typeof verifyRetellSignature = verifyRetellSignature,
+): RetellKeySlot | null {
+  if (verify(rawBody, keys.primary, signature, options)) return 'primary';
+  if (
+    keys.previous !== undefined &&
+    keys.previous.length > 0 &&
+    keys.previous !== keys.primary &&
+    verify(rawBody, keys.previous, signature, options)
+  ) {
+    return 'previous';
+  }
+  return null;
+}

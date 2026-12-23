@@ -517,4 +517,38 @@ describe('book_consultation tool', () => {
     if (result.status === 'ok') expect(result.payload['booked']).toBe(false);
     expect(getTeamSlots).not.toHaveBeenCalled();
   });
+
+  it('does not create a SECOND booking when one was already confirmed earlier in the call (in-call idempotency, F1)', async () => {
+    const repo = await seededRepo('L1');
+    // A consultation was already booked earlier in THIS call.
+    await repo.update(CALL_ID, { bookingStatus: BookingStatus.CONFIRMED, appointmentId: 'A1' });
+
+    const getTeamSlots = vi.fn().mockResolvedValue({ slots: [{ starts_at: SLOT }], mode: 'pool' });
+    const bookTeamAppointment = vi.fn();
+    const client = fakeGuidedBoostClient({ getTeamSlots, bookTeamAppointment });
+    const { rawBody, signature } = toolPayload(TOOL.BOOK_CONSULTATION, {
+      confirmed: true,
+      starts_at: SLOT,
+      meeting_type: 'phone',
+      timezone: 'Asia/Kolkata',
+    });
+
+    const result = await processToolRequest({
+      rawBody,
+      signature,
+      apiKey: TEST_API_KEY,
+      repo,
+      client,
+    });
+
+    expect(result.status).toBe('ok');
+    if (result.status === 'ok') {
+      expect(result.payload['booked']).toBe(true);
+      expect(result.payload['already_booked']).toBe(true);
+      expect(result.payload['appointment_id']).toBe('A1');
+    }
+    // No second booking, and availability was never even re-checked.
+    expect(bookTeamAppointment).not.toHaveBeenCalled();
+    expect(getTeamSlots).not.toHaveBeenCalled();
+  });
 });
