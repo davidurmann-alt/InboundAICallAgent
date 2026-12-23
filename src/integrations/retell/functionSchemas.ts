@@ -17,8 +17,8 @@ const callSchema = z
     from_number: z.string().nullish(),
     to_number: z.string().nullish(),
     agent_id: z.string().nullish(),
-    metadata: z.record(z.unknown()).nullish(),
-    retell_llm_dynamic_variables: z.record(z.unknown()).nullish(),
+    metadata: z.record(z.string(), z.unknown()).nullish(),
+    retell_llm_dynamic_variables: z.record(z.string(), z.unknown()).nullish(),
   })
   .passthrough();
 
@@ -26,8 +26,8 @@ export const functionRequestSchema = z
   .object({
     call: callSchema,
     name: z.string().min(1).nullish(),
-    args: z.union([z.record(z.unknown()), z.string()]).nullish(),
-    arguments: z.union([z.record(z.unknown()), z.string()]).nullish(),
+    args: z.union([z.record(z.string(), z.unknown()), z.string()]).nullish(),
+    arguments: z.union([z.record(z.string(), z.unknown()), z.string()]).nullish(),
   })
   .passthrough();
 

@@ -71,7 +71,7 @@ const envSchema = z.object({
    * rejected.
    */
   CORS_ALLOWED_ORIGINS: commaList
-    .default('')
+    .prefault('')
     .refine(
       (origins) => !origins.includes('*'),
       'CORS_ALLOWED_ORIGINS must not contain "*". List explicit origins instead.',
