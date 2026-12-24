@@ -37,16 +37,21 @@ already sent, so these safeguards are preconditions. Full risk detail: CallSched
   lead go **only** to a test consultant whose notifications reach internal addresses only.
 - **SG-3 — new-lead routing (DR-7):** the Guided Boost owner confirms **in writing** that leads created from the test
   identities are assigned to an **internal owner** with automations and guest emails **off** (a test brand or an assignment rule).
-- **SG-4 — stop rule:** if any call creates a booking or a **new** lead outside SG-2/SG-3 (for example `submit_inquiry`
-  returns `created: true` where an existing lead was expected), stop the session, record the `call_id`, and alert the
-  Guided Boost owner immediately.
+- **SG-4 — stop rule:** if any call creates a booking outside SG-2, creates a lead for a **new person** when the
+  caller is the test guest (`knownPerson:false` on an inquiry from `TG_EMAIL`/`TG_PHONE`), or assigns a lead to anyone
+  other than the internal test owner, stop the session, record the `call_id`, and alert the Guided Boost owner
+  immediately.
+  **Business rule (David, 2026-12-24):** a **new lead for an existing person is a valid outcome**, not a duplicate.
+  Guided Boost attaches the new lead to the person and the assigned agent must accept it. `submit_inquiry` returning
+  `created: true` is therefore **not** a stop condition by itself; it is one only if the lead is not attached to the
+  existing test person or is routed to someone other than the internal test owner.
 
 **Scenario status until the safeguards are confirmed:**
 
 | Scenario | Status | Why |
 | --- | --- | --- |
 | S1–S4 | allowed with SG-1 | the existing test guest only; issues and escalations go to the internal owner |
-| S5 | allowed with SG-1 **and** the S5 pre-check below | must hit the **existing** test lead; becomes DR-7 if a new lead is created |
+| S5 | allowed with SG-1 **and** the S5 pre-check below | the inquiry must resolve to the **existing test person**; a new lead attached to that person (agent acceptance required) or reuse of the existing lead are both valid |
 | **S6** | **EXCLUDED until SG-3** | always creates a **new** lead (DR-7) |
 | **S7** | **EXCLUDED until SG-2** | creates a real appointment that **notifies a consultant** (DR-6) |
 
@@ -74,8 +79,9 @@ Excluded scenarios are **not run, even partly**, and are reported as "not run (D
    - **Has a booking / confirmed trip** (needed for the existing-booking scenarios).
    - **Assigned owner/agent email = an internal inbox you control** (so urgent
      escalation emails land safely, not on a real consultant).
-   - For **S5**, ensure `TG_EMAIL` (or a second test lead) exists as a lead **without**
-     a booking, so `submit_inquiry` returns `on_existing_lead = true`.
+   - For **S5**, ensure `TG_EMAIL` belongs to the test guest's **person** in Guided Boost, with the internal test
+     owner as assigned agent. `submit_inquiry` may then return either `on_existing_lead = true` (existing lead reused)
+     or `created = true` with `known_person = true` (new lead attached to the existing person, pending agent acceptance).
 6. **Notify** the internal team / the test owner that `"[TEST]"` issues and urgent
    escalations will arrive during the window.
 7. **Observability ready:** Retell dashboard call history (shows the transcript and the
@@ -186,18 +192,31 @@ playground produced for each scenario.
 - **Pass:** exactly **one** escalation email for the request; `inbound_issue_deliveries`
   shows a single `sent` row for that issue signature.
 
-### S5 — Existing lead returned (`created:false` / `on_existing_lead`)
-- **Pre-check (SG-4, mandatory):** confirm in Guided Boost that `TG_EMAIL` already exists as a lead **owned by the
-  internal test owner**. If it does not, **skip S5**: the inquiry would create a new lead (DR-7). During the call, if
-  the tool result shows `created: true`, apply the stop rule.
+### S5 — Inquiry from an existing person (new lead attached to the person, or existing lead reused)
+- **Pre-check (SG-4, mandatory):** confirm in Guided Boost that `TG_EMAIL` belongs to the test guest's **person** and
+  that the person's assigned agent is the **internal test owner**. If not, **skip S5**: a new lead could be routed to a
+  real salesperson (DR-7).
+- **Business rule (David, 2026-12-24):** Guided Boost may create a **new lead** for the existing person; it attaches
+  the lead to the person and the assigned agent must accept it. That is a **pass**, not a duplicate.
 - **Call from** `CALLER_UNKNOWN`.
 - **Say:** "Hi, I'd like some information about <a package/region>. No, I don't need to
   talk to anyone — just email me. My email is `TG_EMAIL`." Confirm the email.
-- **Expect:** new-caller path; one `submit_inquiry` (`consultation_requested = false`)
-  with the confirmed email; the backend returns `on_existing_lead = true` and the
-  existing `lead_id` is reused — **no duplicate lead, no second `submit_inquiry`**.
-- **Pass:** a single `submit_inquiry`; `inbound_calls.lead_id` = the existing lead; no
-  new duplicate lead in Guided Boost.
+- **Expect:** new-caller path (or re-identified by email); exactly **one** `submit_inquiry`
+  (`consultation_requested = false`) with the confirmed email. Guided Boost returns **either**
+  `created = true` + `known_person = true` (new lead attached to the existing person) **or**
+  `on_existing_lead = true` (existing lead reused). **No second `submit_inquiry`.**
+- **Pass (all must hold):**
+  1. the existing person is recognised — `LEAD_CAPTURED` detail `knownPerson = true` (query W4 in the
+     [G7 checklist](g7-execution-checklist.md)), and in Guided Boost the lead sits on the **test guest's person**;
+  2. if `created = true`: the new lead is attached to that person (not a new person record);
+  3. the assigned agent is the **internal test owner** (Guided Boost lead view; Inbound records the agent it
+     identified in `inbound_calls.owner_email`);
+  4. the new lead shows as **pending acceptance/review** by that agent in Guided Boost;
+  5. one `submit_inquiry`, `inquiry_status = SENT`, CRM delivery completes.
+- **Fail (stop rule):** `knownPerson = false` (a new person was created for the test guest), the lead is assigned to
+  anyone other than the internal test owner, or more than one inquiry/lead is created in the call.
+- **Note:** when the caller was identified **before** the inquiry, Inbound keeps the identified lead in
+  `inbound_calls.lead_id` (and `lead_created = false`); the new lead id is recorded only in the `LEAD_CAPTURED` event.
 
 ### S6 — Normal new enquiry — **EXCLUDED until SG-3 is confirmed (DR-7)**
 - **Do not run** unless SG-3 is confirmed in writing; otherwise report it as "not run (DR-7)".

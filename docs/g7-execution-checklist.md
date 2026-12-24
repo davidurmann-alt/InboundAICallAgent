@@ -18,8 +18,8 @@
 | E7 | Production healthy: `/health` + `/health/ready` 200; Watchdog `HEALTHY`; no `calls_in_progress` (W0) | W0 output |
 | E8 | Baseline **W0** recorded (§2) | W0 output incl. `t0` |
 
-**Scenario status (unchanged from the staged plan):** S1–S4 allowed (SG-1). S5 only after its pre-check
-(`TG_EMAIL` already a lead owned by the internal test owner). **S6 EXCLUDED until SG-3** (creates a new lead,
+**Scenario status (as in the staged plan; S5 updated 2026-12-24 for David's existing-person rule):** S1–S4 allowed (SG-1). S5 only after its pre-check
+(`TG_EMAIL` belongs to the test guest's person, whose assigned agent is the internal test owner). **S6 EXCLUDED until SG-3** (creates a new lead,
 DR-7). **S7 EXCLUDED until SG-2** (books with a real consultant, DR-6). Excluded scenarios are recorded
 "not run (DR-7)" / "not run (DR-6)" and do **not** fail G7.
 
@@ -51,7 +51,7 @@ Per call, use the staged plan's §3 queries with the Retell `call_id`. Expected 
 | S2 phone-verified booked guest | 1 row, `caller_type EXISTING_CUSTOMER` (or `EXISTING_LEAD`), `lead_created false` | `CALLER_IDENTIFIED`, `EXISTING_CALLER`, `LEAD_RESOLVED`, `CRM_UPDATED` | 0 unless issue logged | `LEAD_CREATED`, trip/payment read to an unverified caller |
 | S3 urgent live-agent request | 1 row, `urgency URGENT`, `lead_created false` | `EXISTING_LEAD_ISSUE` (detail `"delivery":"sent"`, `"leadCreated":false`), `URGENT_ESCALATION` | **1** row: `status sent`, `attempts 1`, `uncertain false`, `kind` set | a 2nd escalation email |
 | S4 repeat of S3 in the same call | same row as S3 | additionally `ISSUE_DEDUPLICATED` | **still 1** row for that issue | `ISSUE_POSSIBLE_DUPLICATE`, a 2nd Guided Boost issue |
-| S5 existing lead returned | 1 row, `inquiry_status SENT`, `lead_created false` | `LEAD_RESOLVED` | 0 | `LEAD_CREATED` (→ SG-4 stop) |
+| S5 inquiry from the existing test person | 1 row, `inquiry_status SENT`; `lead_created false` when the caller was identified first (the new lead id is then only in the event) | exactly **one** `LEAD_CAPTURED` with `knownPerson = true` and either `created = true` (new lead on the existing person — valid per David, 2026-12-24) or `created = false` (existing lead reused); see **W4** | 0 | `knownPerson = false`, a second `LEAD_CAPTURED`, routing to anyone but the internal test owner (→ SG-4 stop) |
 | S6 / S7 | — **excluded** — | — | — | — |
 
 All rows: `crm_updated_at` and `call_record_sent_at` become non-null.
@@ -83,14 +83,40 @@ ORDER BY at;
 **Stop immediately** (then alert the Guided Boost owner before anything else) if:
 - W1 shows a `retell_call_id` that is not one of the testers' calls (a real caller during the window is fine, but
   must not be confused with a test — note it and exclude it);
-- any W1 test row has `lead_created = true` or `booking_status <> 'NONE'` (DR-7 / DR-6);
+- any W1 test row has `booking_status <> 'NONE'` (DR-6);
+- any test call outside S5 has `lead_created = true`, or the S5 call fails W4 (new lead **not** on the existing test
+  person, or more than one inquiry). A new lead for the existing person is **valid** (David, 2026-12-24) and is not a
+  stop condition by itself;
 - W2 shows `uncertain = true`, `attempts > 1`, or more than one row for the S3/S4 issue;
 - W3 returns **any** row;
 - a real consultant or salesperson receives any email, or the agent reads trip/payment details to an unverified caller.
 
+### W4 — S5 existing-person check (run with the S5 `call_id`; booleans only, no contact data)
+
+```sql
+SELECT (e.detail->>'created')::boolean                     AS new_lead_created,
+       (e.detail->>'knownPerson')::boolean                 AS existing_person_recognised,
+       (e.detail->>'personId') IS NOT NULL                 AS person_id_returned,
+       ((e.detail->>'leadId') IS DISTINCT FROM c.lead_id)  AS inquiry_lead_differs_from_call_lead,
+       c.lead_created, c.inquiry_status,
+       c.owner_email IS NOT NULL                           AS owner_recorded,
+       (SELECT count(*) FROM call_events x
+         WHERE x.retell_call_id = c.retell_call_id AND x.event_type = 'LEAD_CAPTURED') AS inquiries_in_call
+FROM inbound_calls c
+JOIN call_events e ON e.retell_call_id = c.retell_call_id AND e.event_type = 'LEAD_CAPTURED'
+WHERE c.retell_call_id = '<S5_CALL_ID>';
+```
+
+**Pass:** `existing_person_recognised = true`, `inquiries_in_call = 1`, `inquiry_status = SENT`. When
+`new_lead_created = true` (and, if the caller was identified first, `inquiry_lead_differs_from_call_lead = true`),
+confirm **in Guided Boost** that the new lead is on the test guest's **person**, assigned to the **internal test
+owner**, and **pending that agent's acceptance**. Inbound does not store the new lead's assigned agent; Guided Boost is
+the source of truth for routing and acceptance.
+
 ## 5. Exit / recording
 
-G7 **passes** when S1–S4 (and S5 if its pre-check passed) pass for **both** brands, W1–W3 are clean, and every
+G7 **passes** when S1–S4 (and S5 if its pre-check passed) pass for **both** brands, W1–W3 are clean, W4 passes for
+each S5 call, and every
 excluded scenario is recorded as "not run". Record: window, testers, each `call_id` with PASS/FAIL, W0–W3
 outputs, and the Guided Boost cleanup confirmation (staged plan §6).
 
