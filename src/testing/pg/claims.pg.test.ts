@@ -33,6 +33,15 @@ const SIG = issueSignature(P.kind, P.urgency, P.issue);
 const OK = { ok: true, lead_id: 'L-pg', lead_created: false, alerted: { to: [], cc: [] }, alert_sent: true };
 const WORKERS = 8;
 
+/**
+ * PG_VIA_POOLER=1: the nightly job runs this file THROUGH PgBouncer in transaction mode (Neon's
+ * `-pooler` mode). A client connection then has no dedicated server backend, so the checks that
+ * address a specific backend PID (lock-wait proofs via pg_stat_activity, pg_terminate_backend)
+ * cannot apply; they run on every push in the direct real-PostgreSQL CI job. The concurrency races
+ * (N connections → exactly one winner) are the point of the pooler run and always execute.
+ */
+const VIA_POOLER = process.env['PG_VIA_POOLER'] === '1';
+
 let admin: Worker;
 const workers: Worker[] = [];
 
@@ -40,8 +49,10 @@ beforeAll(async () => {
   await runMigrations();
   admin = await connect();
   for (let i = 0; i < WORKERS; i += 1) workers.push(await connect());
-  const pids = new Set(await Promise.all(workers.map(backendPid)));
-  expect(pids.size).toBe(WORKERS); // genuinely independent backends
+  if (!VIA_POOLER) {
+    const pids = new Set(await Promise.all(workers.map(backendPid)));
+    expect(pids.size).toBe(WORKERS); // genuinely independent backends
+  }
 });
 
 afterAll(async () => {
@@ -66,6 +77,15 @@ async function ledger(call: string) {
   );
   return r.rows[0] as { status: string; uncertain: boolean; attempts: number; claimed_at: Date | null };
 }
+
+describe.runIf(VIA_POOLER)('pooler mode is real', () => {
+  it('connections terminate at PgBouncer, not directly at PostgreSQL', async () => {
+    const clientPort = Number(new URL(process.env['PG_TEST_URL'] ?? '').port);
+    const r = await admin.query<{ port: number }>('SELECT inet_server_port() AS port');
+    expect(clientPort).toBeGreaterThan(0);
+    expect(r.rows[0]?.port).not.toBe(clientPort); // the server listens elsewhere: a proxy is in the path
+  });
+});
 
 describe('issue ledger — only one worker can claim', () => {
   it('fresh row: 8 connections × 40 rounds → exactly one claim per round', async () => {
@@ -92,7 +112,7 @@ describe('issue ledger — only one worker can claim', () => {
     }
   });
 
-  it('proof of serialisation: B blocks on A\u2019s uncommitted claim (Lock wait), stands down on COMMIT', async () => {
+  it.skipIf(VIA_POOLER)('proof of serialisation: B blocks on A\u2019s uncommitted claim (Lock wait), stands down on COMMIT', async () => {
     const [A, B] = [workers[0]!, workers[1]!];
     const bPid = await backendPid(B); // read BEFORE B blocks: a pg.Client runs one query at a time
     await A.query('BEGIN');
@@ -103,7 +123,7 @@ describe('issue ledger — only one worker can claim', () => {
     expect(await pending).toEqual({ claimed: false, refusal: 'in_flight' });
   });
 
-  it('claimer\u2019s backend killed mid-transaction → its claim aborts and the waiter claims cleanly', async () => {
+  it.skipIf(VIA_POOLER)('claimer\u2019s backend killed mid-transaction → its claim aborts and the waiter claims cleanly', async () => {
     const victim = await connect(undefined, true);
     const victimPid = await backendPid(victim);
     const B = workers[1]!;
@@ -183,7 +203,7 @@ describe('issue ledger — leases', () => {
     expect(await ledger('live')).toEqual(before);
   });
 
-  it('a CRASHED claim (backend died after commit) → all later claimers refused; row → uncertain', async () => {
+  it.skipIf(VIA_POOLER)('a CRASHED claim (backend died after commit) → all later claimers refused; row → uncertain', async () => {
     const crashed = await connect(undefined, true);
     const t0 = Date.now();
     await as(crashed, () => repo.claimIssueDelivery('crash', SIG, 60_000, P, t0));
@@ -258,7 +278,7 @@ describe('BOOK-2 — consultation booking claim on real PostgreSQL', () => {
     expect(after.some(Boolean)).toBe(false);
   });
 
-  it('proof of serialisation: B\u2019s claim waits on A\u2019s uncommitted claim, then loses', async () => {
+  it.skipIf(VIA_POOLER)('proof of serialisation: B\u2019s claim waits on A\u2019s uncommitted claim, then loses', async () => {
     await repo.createOrGetInbound({ retellCallId: 'bkLock' });
     const [A, B] = [workers[0]!, workers[1]!];
     const bPid = await backendPid(B);
