@@ -68,4 +68,5 @@ jobs:
       - name: Real-PostgreSQL harness THROUGH the pooler
         env:
           PG_TEST_URL: postgres://postgres:postgres@localhost:6432/inbound_test
+          PG_VIA_POOLER: '1'
         run: npx vitest run --config vitest.pg.config.ts src/testing/pg/claims.pg.test.ts
